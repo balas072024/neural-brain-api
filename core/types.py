@@ -2,7 +2,7 @@
 from enum import Enum
 from datetime import datetime
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 
 # ═══════════════════════════════════════════════════════
@@ -76,6 +76,8 @@ class ModelConfig:
     total_tokens: int = 0
     total_cost: float = 0.0
     category: str = "general"  # general, code, vision, audio, reasoning, embedding
+    upstream_id: str = ""      # the provider's own name for the model, when it differs from id
+    price_known: bool = True   # False for discovered models whose price nobody published
 
 
 @dataclass
@@ -106,7 +108,7 @@ class CompletionRequest:
     stop: List[str] = field(default_factory=list)
     stream: bool = False
     tools: List[Dict] = field(default_factory=list)
-    tool_choice: str = "auto"
+    tool_choice: Any = "auto"   # "auto" | "none" | "required" | {"type": "function", ...}
     response_format: Optional[Dict] = None
     routing_strategy: RoutingStrategy = RoutingStrategy.LOCAL_FIRST
     required_capabilities: List[ModelCapability] = field(default_factory=list)
@@ -147,6 +149,7 @@ class StreamResult:
     cost: float = 0.0
     latency_ms: float = 0.0
     ttft_ms: float = 0.0          # time to first token
+    tool_calls: List[Dict] = field(default_factory=list)   # complete calls, OpenAI shape
     models_tried: List[str] = field(default_factory=list)
 
 

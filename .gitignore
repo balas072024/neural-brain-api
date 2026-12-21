@@ -1,5 +1,6 @@
 # Environment & Secrets
 .env
+models.json
 *.env.local
 
 # Python

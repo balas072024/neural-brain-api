@@ -15,7 +15,7 @@ import time
 import asyncio
 import logging
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 from contextlib import asynccontextmanager
 
 # ── Load .env FIRST (before any imports that use env vars) ──
@@ -84,6 +84,20 @@ async def lifespan(app: FastAPI):
                     await brain.quantization.scan_models()
         asyncio.create_task(_background_pull())
 
+    # Optional: reconcile the built-in catalog with what providers serve today.
+    if os.getenv("NEURAL_BRAIN_SYNC_MODELS", "false").strip().lower() in ("1", "true", "yes", "on"):
+        async def _sync_catalog():
+            for ptype, cfg in list(brain.providers.items()):
+                if cfg.is_local or not cfg.api_key:
+                    continue
+                try:
+                    report = await brain.sync_provider_models(ptype.value)
+                    logger.info(f"Catalog sync {ptype.value}: +{len(report['added'])} new, "
+                                f"{len(report['catalog_not_listed'])} not listed")
+                except Exception as e:
+                    logger.warning(f"Catalog sync {ptype.value} failed: {e}")
+        asyncio.create_task(_sync_catalog())
+
     # Background task: periodic learning data save
     async def _periodic_save():
         while True:
@@ -146,6 +160,10 @@ class ChatRequest(BaseModel):
     max_tokens: int = 4096
     stream: bool = False
     tools: List[Dict] = []
+    tool_choice: Any = "auto"
+    response_format: Optional[Dict] = None
+    stop: Union[str, List[str], None] = None
+    top_p: float = 1.0
     product: str = ""
     routing_strategy: str = "local_first"
     required_capabilities: List[str] = []
@@ -254,7 +272,20 @@ async def chat_completions(request: Request, body: ChatRequest):
         logger.debug(f"[INCOMING MSGS] {str(body.messages)[:300]}")
     model_lower = (body.model or "").lower().strip()
 
-    if model_lower in ENSEMBLE_MODEL_IDS or model_lower.startswith("ensemble"):
+    is_ensemble = model_lower in ENSEMBLE_MODEL_IDS or model_lower.startswith("ensemble")
+    uses_tools = bool(body.tools) or any(
+        m.get("role") == "tool" or m.get("tool_calls") for m in body.messages)
+    preferred: List[str] = []
+    if is_ensemble and uses_tools:
+        # A tool conversation has to stay with one model and keep its tool
+        # messages intact, so the ensemble only picks the specialist here.
+        qtype, _conf, ranked = ensemble.plan_stream(body.messages, body.system, "smart")
+        body.model, preferred = ranked[0], ranked[1:]
+        is_ensemble = False
+    else:
+        qtype = ""
+
+    if is_ensemble:
         if "/" in model_lower:
             mode = model_lower.split("/", 1)[1]
         elif model_lower in ("neural-brain-auto", "neural-brain-ensemble"):
@@ -309,7 +340,12 @@ async def chat_completions(request: Request, body: ChatRequest):
         messages=body.messages, model=body.model, provider=body.provider,
         system=body.system, temperature=body.temperature, max_tokens=body.max_tokens,
         stream=body.stream, tools=body.tools, product=body.product, tags=body.tags,
+        tool_choice=body.tool_choice, response_format=body.response_format,
+        top_p=body.top_p,
+        stop=[body.stop] if isinstance(body.stop, str) else (body.stop or []),
     )
+    if qtype:
+        req._query_type = qtype
     try:
         req.routing_strategy = RoutingStrategy(body.routing_strategy)
     except ValueError:
@@ -323,13 +359,18 @@ async def chat_completions(request: Request, body: ChatRequest):
 
     if body.stream:
         result = StreamResult()
-        return _sse(_stream_events(brain.complete_stream(req, result=result), result))
+        return _sse(_stream_events(
+            brain.complete_stream(req, result=result, preferred=preferred), result))
     try:
-        resp = await brain.complete(req)
+        resp = await brain.complete(req, preferred=preferred)
+        message: Dict[str, Any] = {"role": "assistant", "content": resp.content}
+        if resp.tool_calls:
+            message["tool_calls"] = resp.tool_calls
+            message["content"] = resp.content or None
         return {
             "id": resp.id, "object": "chat.completion", "model": resp.model,
             "provider": resp.provider,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": resp.content},
+            "choices": [{"index": 0, "message": message,
                         "finish_reason": resp.finish_reason}],
             "usage": resp.usage, "cost_usd": resp.cost,
             "latency_ms": round(resp.latency_ms, 1), "cached": resp.cached,
@@ -370,8 +411,9 @@ async def _stream_events(chunks, result: StreamResult, provider: str = ""):
 
     try:
         first = True
-        async for text in chunks:
-            delta = {"content": text}
+        async for item in chunks:
+            # str = text; dict = {"tool_calls": [...]} already in OpenAI delta shape
+            delta = dict(item) if isinstance(item, dict) else {"content": item}
             if first:
                 delta["role"] = "assistant"
                 first = False
@@ -546,6 +588,17 @@ async def list_providers():
 async def setup_provider(body: ProviderSetup):
     config = brain.configure_provider(body.provider, api_key=body.api_key, base_url=body.base_url)
     return {"provider": body.provider, "configured": True, "models": len(config.models)}
+
+@app.post("/api/providers/{provider}/sync")
+async def sync_provider(provider: str, disable_missing: bool = False):
+    """Ask a provider which models it serves now: add new ones, report (or
+    disable) catalog entries it no longer lists. Admin only."""
+    try:
+        return await brain.sync_provider_models(provider, disable_missing=disable_missing)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Sync failed: {e}")
 
 @app.post("/api/providers/ollama/discover")
 async def discover_ollama():
@@ -827,11 +880,15 @@ async def websocket_chat(ws: WebSocket):
                     product=data.get("product", ""), system=data.get("system", ""),
                     temperature=data.get("temperature", 0.7),
                     max_tokens=data.get("max_tokens", 4096), stream=True,
+                    tools=data.get("tools", []), tool_choice=data.get("tool_choice", "auto"),
                 )
                 result = StreamResult()
                 try:
                     async for chunk in brain.complete_stream(req, result=result):
-                        await ws.send_text(json.dumps({"type": "chunk", "content": chunk}))
+                        if isinstance(chunk, dict):
+                            await ws.send_text(json.dumps({"type": "tool_calls", **chunk}))
+                        else:
+                            await ws.send_text(json.dumps({"type": "chunk", "content": chunk}))
                 except WebSocketDisconnect:
                     raise
                 except Exception as e:
@@ -840,7 +897,8 @@ async def websocket_chat(ws: WebSocket):
                 await ws.send_text(json.dumps({
                     "type": "done", "model": result.model, "usage": result.usage,
                     "cost_usd": result.cost, "request_id": result.request_id,
-                    "finish_reason": result.finish_reason}))
+                    "finish_reason": result.finish_reason,
+                    "tool_calls": result.tool_calls}))
             elif data.get("type") == "ping":
                 await ws.send_text(json.dumps({"type": "pong"}))
     except WebSocketDisconnect:

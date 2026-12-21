@@ -290,7 +290,34 @@ Exact-match cache keyed on everything that can change the answer: messages, syst
 - Streams get the same routing, rate limits, usage tracking and learning as normal requests.
 - If a model fails before sending anything, the next candidate takes over. Once text has been sent, a failure is reported as an `error` event instead - switching models mid-answer would splice two answers together.
 - `ensemble/smart`, `ensemble/fastest` and `ensemble/strongest` stream token by token. `ensemble/consensus` and `ensemble/chain` need complete answers first, so they arrive as one chunk.
-- Streams are not cached. Tool calls are not streamed yet; use a normal request for tools. Gemini models answer in a single chunk.
+- Streams are not cached. Tool calls stream as OpenAI-style `tool_calls` deltas. Gemini streams natively.
+
+## Tool calling
+
+Send tools the OpenAI way (`tools`, `tool_choice`, then `role: "tool"` results) and get `tool_calls` back in the OpenAI shape, whichever provider answers. Neural Brain translates for Anthropic and Ollama. Bare `{name, description, parameters}` and Anthropic-style `input_schema` definitions are accepted too.
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8200/api/v1", api_key="your-key-or-anything-locally")
+resp = client.chat.completions.create(
+    model="ollama/qwen3:8b",
+    messages=[{"role": "user", "content": "Weather in Abu Dhabi?"}],
+    tools=[{"type": "function", "function": {
+        "name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+)
+print(resp.choices[0].message.tool_calls)
+```
+
+Gemini models do not take tools through this gateway yet; a tool request skips them and goes to the next model. With an `ensemble/*` model and tools, the ensemble picks the specialist and that one model handles the whole tool conversation.
+
+## Keeping the model list current
+
+The built-in catalog is a snapshot and goes stale. Two ways to correct it without touching code:
+
+- **Sync from the provider** (admin): `POST /api/providers/{provider}/sync` asks the provider what it serves now, adds models the catalog lacks, and lists catalog entries the provider no longer offers. Add `?disable_missing=true` to switch those off. Set `NEURAL_BRAIN_SYNC_MODELS=true` to run this for every configured provider at startup.
+- **Local override file**: copy `models.example.json` to `models.json` to add models, correct prices or disable entries.
+
+Synced models have a price only when the provider publishes one (OpenRouter does). The rest are marked `price_known: false`, so `cheapest` routing and cost caps never mistake "unknown" for "free".
 
 ## How the router learns
 

@@ -43,6 +43,8 @@ from typing import Dict, List, Optional, Any, AsyncGenerator, Union
 from collections import defaultdict, OrderedDict
 
 from core import quality as quality_signals
+from core import tools as tool_format
+from core import discovery
 
 logger = logging.getLogger("neural-brain")
 
@@ -66,7 +68,13 @@ from core.presets import PRODUCT_PRESETS  # noqa: F401
 
 class NeuralBrain:
     def __init__(self):
-        self.models: Dict[str, ModelConfig] = dict(DEFAULT_MODELS)
+        # Deep copy: per-model stats and enabled flags must not leak into the
+        # shared catalog (or into another NeuralBrain instance).
+        self.models: Dict[str, ModelConfig] = copy.deepcopy(DEFAULT_MODELS)
+        try:
+            discovery.load_models_file(self.models)
+        except Exception as e:
+            logger.warning(f"Could not apply models file: {e}")
         self.providers: Dict[ProviderType, ProviderConfig] = {}
         self.router = SmartRouter(self.models)
         self.cache = PromptCache()
@@ -280,7 +288,8 @@ class NeuralBrain:
             if score is None:
                 self._maybe_judge(req, resp, model, query_type)
 
-    async def complete(self, req: CompletionRequest) -> CompletionResponse:
+    async def complete(self, req: CompletionRequest,
+                       preferred: Optional[List[str]] = None) -> CompletionResponse:
         self._apply_preset(req)
 
         cached = self.cache.get(req)
@@ -292,7 +301,7 @@ class NeuralBrain:
 
         # One path for every request: the explicitly requested model goes first,
         # then the router's picks. Rate limits, usage and learning apply to all.
-        candidates, pinned = self._candidates(req)
+        candidates, pinned = self._candidates(req, preferred)
         last_error = None
         for model in candidates:
             refused = self._admit(model, pinned)
@@ -310,6 +319,10 @@ class NeuralBrain:
             self._record_success(req, model, resp, query_type)
             return resp
         raise RuntimeError(f"All providers failed. Last error: {last_error}")
+
+    async def sync_provider_models(self, provider: str, disable_missing: bool = False) -> Dict:
+        """Reconcile the catalog with what a provider serves now (core/discovery.py)."""
+        return await discovery.sync_provider(self, provider, disable_missing=disable_missing)
 
     def _remember_request(self, request_id: str, model_id: str, query_type: str):
         if not request_id:
@@ -369,9 +382,12 @@ class NeuralBrain:
 
     async def complete_stream(self, req: CompletionRequest,
                               result: Optional[StreamResult] = None,
-                              preferred: Optional[List[str]] = None) -> AsyncGenerator[str, None]:
-        """Stream text chunks, with the same routing, failover, rate limits,
+                              preferred: Optional[List[str]] = None) -> AsyncGenerator[Any, None]:
+        """Stream an answer, with the same routing, failover, rate limits,
         usage tracking and learning as complete().
+
+        Yields ``str`` for text and ``{"tool_calls": [...]}`` for tool-call
+        deltas (OpenAI delta shape). Complete calls end up in result.tool_calls.
 
         Failover happens only before the first chunk: once text has reached the
         caller, switching models would splice two answers together, so a
@@ -396,24 +412,38 @@ class NeuralBrain:
             result.request_id = req.request_id or uuid.uuid4().hex[:16]
             result.usage, result.finish_reason = {}, "stop"
             result.models_tried.append(model.id)
+            result.tool_calls = []
             start = time.time()
             parts: List[str] = []
+            calls = tool_format.ToolCallAssembler()
+            started = False
             try:
                 async for chunk in self._stream_provider(model, req, result):
-                    if not chunk:
+                    if isinstance(chunk, dict):       # {"tool_calls": [delta, ...]}
+                        deltas = chunk.get("tool_calls")
+                        if not deltas:
+                            continue
+                        calls.add(deltas)
+                    elif chunk:
+                        parts.append(chunk)
+                    else:
                         continue
-                    if not parts:
+                    if not started:
+                        started = True
                         result.ttft_ms = (time.time() - start) * 1000
-                    parts.append(chunk)
                     yield chunk
-                if not parts:
+                if not started:
                     raise RuntimeError("empty response")
             except Exception as e:
                 self._record_failure(req, model, query_type, e)
-                if parts:
+                if started:
                     raise  # the caller already has part of this model's answer
                 last_error = e
                 continue
+
+            result.tool_calls = calls.result()
+            if result.tool_calls and result.finish_reason in ("", "stop"):
+                result.finish_reason = "tool_calls"
 
             usage = dict(result.usage)
             usage.setdefault("prompt_tokens", 0)
@@ -427,7 +457,7 @@ class NeuralBrain:
                 id=result.request_id, content="".join(parts), model=model.id,
                 provider=model.provider.value, usage=usage, cost=result.cost,
                 latency_ms=result.latency_ms, finish_reason=result.finish_reason,
-                request_id=result.request_id,
+                request_id=result.request_id, tool_calls=result.tool_calls,
             ), query_type)
             return
         raise RuntimeError(f"All providers failed. Last error: {last_error}")
@@ -501,120 +531,219 @@ class NeuralBrain:
             resp = await self._call_openai_compatible(model, req)
         resp.latency_ms = (time.time() - start) * 1000
         resp.request_id = request_id
+        if not resp.id:  # Ollama and Gemini return none; clients expect one
+            resp.id = f"chatcmpl-{request_id}"
         resp.cost = self._calculate_cost(model, resp.usage)
         return resp
 
-    async def _call_anthropic(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
-        import aiohttp
+    # ─── Request builders (shared by the buffered and the streaming calls) ───
+
+    _ANTHROPIC_FINISH = {"end_turn": "stop", "stop_sequence": "stop",
+                         "max_tokens": "length", "tool_use": "tool_calls"}
+    _GOOGLE_FINISH = {"STOP": "stop", "MAX_TOKENS": "length"}
+
+    def _anthropic_request(self, model: ModelConfig, req: CompletionRequest, stream: bool):
         provider = self.providers.get(ProviderType.ANTHROPIC)
         key = provider.api_key if provider else os.getenv("ANTHROPIC_API_KEY", "")
+        base = (provider.base_url if provider and provider.base_url
+                else "https://api.anthropic.com").rstrip("/")
+        messages, system = tool_format.to_anthropic_messages(req.messages, req.system)
         body = {"model": model.id, "max_tokens": req.max_tokens,
-                "temperature": req.temperature, "messages": req.messages}
-        if req.system: body["system"] = req.system
-        if req.tools: body["tools"] = req.tools
+                "temperature": req.temperature, "messages": messages}
+        if stream: body["stream"] = True
+        if system: body["system"] = system
         if req.stop: body["stop_sequences"] = req.stop
-        session = await self._get_session("anthropic")
-        resp = await session.post(
-            "https://api.anthropic.com/v1/messages",
-            headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-            json=body, timeout=aiohttp.ClientTimeout(total=120),
-        )
-        data = await resp.json()
-        if resp.status != 200:
-            raise RuntimeError(f"Anthropic error {resp.status}: {data.get('error', {}).get('message', str(data))}")
-        content = ""
-        tool_calls = []
-        for block in data.get("content", []):
-            if block["type"] == "text": content += block["text"]
-            elif block["type"] == "tool_use": tool_calls.append(block)
-        return CompletionResponse(
-            id=data.get("id", ""), content=content, model=model.id, provider="anthropic",
-            usage={"prompt_tokens": data.get("usage", {}).get("input_tokens", 0),
-                   "completion_tokens": data.get("usage", {}).get("output_tokens", 0),
-                   "total_tokens": data.get("usage", {}).get("input_tokens", 0) + data.get("usage", {}).get("output_tokens", 0)},
-            finish_reason=data.get("stop_reason", "end_turn"), tool_calls=tool_calls,
-        )
+        tools = tool_format.to_anthropic_tools(req.tools)
+        if tools:
+            body["tools"] = tools
+            choice = tool_format.to_anthropic_tool_choice(req.tool_choice)
+            if choice: body["tool_choice"] = choice
+        headers = {"x-api-key": key, "anthropic-version": "2023-06-01",
+                   "content-type": "application/json"}
+        return f"{base}/v1/messages", headers, body
 
-    async def _call_google(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
-        import aiohttp
-        key = os.getenv("GOOGLE_API_KEY", "")
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model.id}:generateContent?key={key}"
-        contents = [{"role": "user" if msg["role"] == "user" else "model",
-                     "parts": [{"text": msg["content"]}]} for msg in req.messages]
-        body = {"contents": contents, "generationConfig": {"temperature": req.temperature, "maxOutputTokens": req.max_tokens}}
-        if req.system: body["systemInstruction"] = {"parts": [{"text": req.system}]}
-        session = await self._get_session("google")
-        resp = await session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=120))
-        data = await resp.json()
-        if "error" in data:
-            raise RuntimeError(f"Google error: {data['error'].get('message', str(data))}")
-        content = data["candidates"][0]["content"]["parts"][0]["text"]
-        usage = data.get("usageMetadata", {})
-        return CompletionResponse(
-            id="", content=content, model=model.id, provider="google",
-            usage={"prompt_tokens": usage.get("promptTokenCount", 0),
-                   "completion_tokens": usage.get("candidatesTokenCount", 0),
-                   "total_tokens": usage.get("totalTokenCount", 0)},
-        )
-
-    async def _call_local(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
-        import aiohttp
-        if model.provider == ProviderType.OLLAMA:
-            endpoint = self._ollama_endpoint(model)
-            model_name = model.id.replace("ollama/", "")
-            messages = []
-            if req.system: messages.append({"role": "system", "content": req.system})
-            messages.extend(req.messages)
-            # Performance: keep_alive=300s keeps model loaded in GPU for fast subsequent calls
-            body = {"model": model_name, "messages": messages, "stream": False,
-                    "keep_alive": "5m",
-                    "options": {"temperature": req.temperature, "num_predict": req.max_tokens,
-                                "num_thread": 0}}  # 0 = auto-detect optimal threads
-            session = await self._get_session("ollama")
-            resp = await session.post(f"{endpoint}/api/chat", json=body,
-                                     timeout=aiohttp.ClientTimeout(total=120))
-            data = await resp.json()
-            if resp.status != 200 or "error" in data:
-                raise RuntimeError(f"Ollama error {resp.status}: {data.get('error', data)}")
-            return CompletionResponse(
-                id="", content=data.get("message", {}).get("content", ""),
-                model=model.id, provider="ollama",
-                usage={"prompt_tokens": data.get("prompt_eval_count", 0),
-                       "completion_tokens": data.get("eval_count", 0),
-                       "total_tokens": data.get("prompt_eval_count", 0) + data.get("eval_count", 0)},
-                finish_reason=data.get("done_reason", "stop") or "stop",
-            )
-        else:
-            return await self._call_openai_compatible(model, req)
-
-    async def _call_openai_compatible(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
-        import aiohttp
+    def _openai_request(self, model: ModelConfig, req: CompletionRequest, stream: bool):
         provider = self.providers.get(model.provider)
-        base_url = model.endpoint or (provider.base_url if provider else "")
+        base_url = (model.endpoint or (provider.base_url if provider else "")
+                    or "https://api.openai.com/v1").rstrip("/")
         key = (provider.api_key if provider else "") or os.getenv(model.api_key_env, "")
         messages = []
         if req.system: messages.append({"role": "system", "content": req.system})
         messages.extend(req.messages)
-        model_id = model.id.split("/")[-1] if "/" in model.id else model.id
+        # upstream_id wins: ids like "anthropic/claude-x" on OpenRouter contain a
+        # slash themselves and must not be cut at it.
+        model_id = model.upstream_id or (model.id.split("/")[-1] if "/" in model.id else model.id)
         body = {"model": model_id, "messages": messages,
                 "temperature": req.temperature, "max_tokens": req.max_tokens}
-        if req.tools:
-            body["tools"] = [{"type": "function", "function": t} for t in req.tools]
+        if req.top_p != 1.0: body["top_p"] = req.top_p
+        if req.stop: body["stop"] = req.stop
+        if req.response_format: body["response_format"] = req.response_format
+        tools = tool_format.normalize_tools(req.tools)
+        if tools:
+            body["tools"] = tools
+            if req.tool_choice and req.tool_choice != "auto":
+                body["tool_choice"] = req.tool_choice
+        if stream:
+            body["stream"] = True
+            if model.provider in self._STREAM_USAGE_PROVIDERS:
+                body["stream_options"] = {"include_usage": True}
         headers = {"Content-Type": "application/json"}
         if key: headers["Authorization"] = f"Bearer {key}"
         if provider and provider.headers: headers.update(provider.headers)
+        return f"{base_url}/chat/completions", headers, body
+
+    def _ollama_request(self, model: ModelConfig, req: CompletionRequest, stream: bool):
+        messages = []
+        if req.system: messages.append({"role": "system", "content": req.system})
+        messages.extend(tool_format.to_ollama_messages(req.messages))
+        options = {"temperature": req.temperature, "num_predict": req.max_tokens,
+                   "num_thread": 0}  # 0 = auto-detect optimal threads
+        if req.top_p != 1.0: options["top_p"] = req.top_p
+        if req.stop: options["stop"] = req.stop
+        # keep_alive keeps the model loaded for fast follow-up calls
+        body = {"model": model.id.replace("ollama/", ""), "messages": messages,
+                "stream": stream, "keep_alive": "5m", "options": options}
+        tools = tool_format.normalize_tools(req.tools)
+        if tools: body["tools"] = tools
+        fmt = req.response_format or {}
+        if fmt.get("type") == "json_object":
+            body["format"] = "json"
+        elif fmt.get("type") == "json_schema":
+            schema = (fmt.get("json_schema") or {}).get("schema")
+            body["format"] = schema or "json"
+        return f"{self._ollama_endpoint(model)}/api/chat", body
+
+    def _google_request(self, model: ModelConfig, req: CompletionRequest, stream: bool):
+        if req.tools or any(m.get("role") == "tool" or m.get("tool_calls") for m in req.messages):
+            # Raising lets the router fall through to a model that can do it.
+            raise RuntimeError("tool calling is not supported for Gemini models through this gateway")
+        provider = self.providers.get(ProviderType.GOOGLE)
+        key = (provider.api_key if provider else "") or os.getenv("GOOGLE_API_KEY", "")
+        base = (provider.base_url if provider and provider.base_url
+                else "https://generativelanguage.googleapis.com/v1beta").rstrip("/")
+        system_parts = [req.system] if req.system else []
+        contents = []
+        for msg in req.messages:
+            text = tool_format._text_of(msg.get("content"))
+            if msg.get("role") in ("system", "developer"):
+                if text: system_parts.append(text)
+                continue
+            contents.append({"role": "model" if msg.get("role") == "assistant" else "user",
+                             "parts": [{"text": text}]})
+        config = {"temperature": req.temperature, "maxOutputTokens": req.max_tokens}
+        if req.top_p != 1.0: config["topP"] = req.top_p
+        if req.stop: config["stopSequences"] = req.stop
+        if (req.response_format or {}).get("type") in ("json_object", "json_schema"):
+            config["responseMimeType"] = "application/json"
+        body = {"contents": contents, "generationConfig": config}
+        if system_parts:
+            body["systemInstruction"] = {"parts": [{"text": "\n\n".join(system_parts)}]}
+        method = "streamGenerateContent?alt=sse" if stream else "generateContent"
+        # Key goes in a header, not the URL, so it stays out of logs and proxies.
+        headers = {"x-goog-api-key": key, "Content-Type": "application/json"}
+        return f"{base}/models/{model.id}:{method}", headers, body
+
+    @classmethod
+    def _google_read(cls, data: Dict):
+        """(text, finish_reason) from one Gemini response or stream event."""
+        candidates = data.get("candidates") or []
+        if not candidates:
+            return "", ""
+        cand = candidates[0]
+        text = "".join(p.get("text", "") for p in (cand.get("content") or {}).get("parts") or [])
+        reason = cand.get("finishReason") or ""
+        return text, cls._GOOGLE_FINISH.get(reason, reason.lower())
+
+    @staticmethod
+    def _google_usage(data: Dict) -> Dict:
+        u = data.get("usageMetadata") or {}
+        return {"prompt_tokens": u.get("promptTokenCount", 0),
+                "completion_tokens": u.get("candidatesTokenCount", 0),
+                "total_tokens": u.get("totalTokenCount", 0)}
+
+    # ─── Buffered calls ───
+
+    async def _call_anthropic(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
+        import aiohttp
+        url, headers, body = self._anthropic_request(model, req, stream=False)
+        session = await self._get_session("anthropic")
+        resp = await session.post(url, headers=headers, json=body,
+                                  timeout=aiohttp.ClientTimeout(total=120))
+        data = await resp.json()
+        if resp.status != 200:
+            raise RuntimeError(f"Anthropic error {resp.status}: {data.get('error', {}).get('message', str(data))}")
+        blocks = data.get("content", [])
+        content = "".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+        usage = data.get("usage", {})
+        stop = data.get("stop_reason") or "end_turn"
+        return CompletionResponse(
+            id=data.get("id", ""), content=content, model=model.id, provider="anthropic",
+            usage={"prompt_tokens": usage.get("input_tokens", 0),
+                   "completion_tokens": usage.get("output_tokens", 0),
+                   "total_tokens": usage.get("input_tokens", 0) + usage.get("output_tokens", 0)},
+            finish_reason=self._ANTHROPIC_FINISH.get(stop, stop),
+            tool_calls=tool_format.from_anthropic_blocks(blocks),
+        )
+
+    async def _call_google(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
+        import aiohttp
+        url, headers, body = self._google_request(model, req, stream=False)
+        session = await self._get_session("google")
+        resp = await session.post(url, headers=headers, json=body,
+                                  timeout=aiohttp.ClientTimeout(total=120))
+        data = await resp.json()
+        if resp.status != 200 or "error" in data:
+            raise RuntimeError(f"Google error {resp.status}: {data.get('error', {}).get('message', str(data))}")
+        if not data.get("candidates"):
+            raise RuntimeError(f"Google returned no answer: {data.get('promptFeedback', data)}")
+        content, finish = self._google_read(data)
+        return CompletionResponse(
+            id="", content=content, model=model.id, provider="google",
+            usage=self._google_usage(data), finish_reason=finish or "stop",
+        )
+
+    async def _call_local(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
+        import aiohttp
+        if model.provider != ProviderType.OLLAMA:
+            return await self._call_openai_compatible(model, req)
+        url, body = self._ollama_request(model, req, stream=False)
+        session = await self._get_session("ollama")
+        resp = await session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=120))
+        data = await resp.json()
+        if resp.status != 200 or "error" in data:
+            raise RuntimeError(f"Ollama error {resp.status}: {data.get('error', data)}")
+        message = data.get("message", {})
+        tool_calls = tool_format.from_ollama_calls(message.get("tool_calls"))
+        return CompletionResponse(
+            id="", content=message.get("content", "") or "",
+            model=model.id, provider="ollama",
+            usage={"prompt_tokens": data.get("prompt_eval_count", 0),
+                   "completion_tokens": data.get("eval_count", 0),
+                   "total_tokens": data.get("prompt_eval_count", 0) + data.get("eval_count", 0)},
+            finish_reason="tool_calls" if tool_calls else (data.get("done_reason") or "stop"),
+            tool_calls=tool_calls,
+        )
+
+    async def _call_openai_compatible(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
+        import aiohttp
+        provider = self.providers.get(model.provider)
+        url, headers, body = self._openai_request(model, req, stream=False)
         session = await self._get_session(model.provider.value)
-        resp = await session.post(f"{base_url}/chat/completions", headers=headers, json=body,
-                                 timeout=aiohttp.ClientTimeout(total=provider.timeout_seconds if provider else 120))
+        resp = await session.post(url, headers=headers, json=body,
+                                  timeout=aiohttp.ClientTimeout(total=provider.timeout_seconds if provider else 120))
         data = await resp.json()
         if resp.status != 200:
             raise RuntimeError(f"{model.provider.value} error: {data}")
         choice = data["choices"][0]
+        message = choice.get("message", {})
         return CompletionResponse(
-            id=data.get("id", ""), content=choice["message"].get("content", ""),
+            id=data.get("id", ""), content=message.get("content") or "",
             model=model.id, provider=model.provider.value,
-            usage=data.get("usage", {}), finish_reason=choice.get("finish_reason", "stop"),
+            usage=data.get("usage", {}), finish_reason=choice.get("finish_reason") or "stop",
+            tool_calls=tool_format.from_openai_calls(message.get("tool_calls")),
         )
+
+    # ─── Streaming calls ───
 
     # Providers known to accept OpenAI's stream_options.include_usage. Others
     # are not sent the field (some reject unknown fields); usage is still read
@@ -628,41 +757,55 @@ class NeuralBrain:
             body = (await resp.text())[:300]
             raise RuntimeError(f"{label} error {resp.status}: {body}")
 
+    @staticmethod
+    async def _sse_json(resp):
+        """Yield the JSON payload of each `data:` line of an SSE response."""
+        async for line in resp.content:
+            text = line.decode("utf-8").strip()
+            if not text.startswith("data:"):
+                continue
+            payload = text[5:].strip()
+            if not payload or payload == "[DONE]":
+                continue
+            try:
+                yield json.loads(payload)
+            except json.JSONDecodeError:
+                continue
+
     async def _stream_provider(self, model: ModelConfig, req: CompletionRequest,
-                               meta: Optional[StreamResult] = None) -> AsyncGenerator[str, None]:
-        """Yield text chunks from one provider. Raises on HTTP or provider
-        errors (they used to end the stream silently, looking like an empty
-        answer). Token usage and finish reason are written to ``meta``."""
+                               meta: Optional[StreamResult] = None) -> AsyncGenerator[Any, None]:
+        """Yield text chunks (str) and tool-call deltas ({"tool_calls": [...]})
+        from one provider. Raises on HTTP or provider errors (they used to end
+        the stream silently, looking like an empty answer). Token usage and
+        finish reason are written to ``meta``."""
         import aiohttp
         meta = meta if meta is not None else StreamResult()
 
         if model.provider == ProviderType.ANTHROPIC:
-            provider = self.providers.get(ProviderType.ANTHROPIC)
-            key = provider.api_key if provider else os.getenv("ANTHROPIC_API_KEY", "")
-            base = (provider.base_url if provider and provider.base_url
-                    else "https://api.anthropic.com").rstrip("/")
-            body = {"model": model.id, "max_tokens": req.max_tokens,
-                    "temperature": req.temperature, "messages": req.messages, "stream": True}
-            if req.system: body["system"] = req.system
-            if req.stop: body["stop_sequences"] = req.stop
+            url, headers, body = self._anthropic_request(model, req, stream=True)
             session = await self._get_session("anthropic")
-            async with session.post(
-                f"{base}/v1/messages",
-                headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-                json=body,
-            ) as resp:
+            async with session.post(url, headers=headers, json=body) as resp:
                 await self._raise_for_stream_status(resp, "Anthropic")
-                async for line in resp.content:
-                    text = line.decode("utf-8").strip()
-                    if not text.startswith("data: "):
-                        continue
-                    try:
-                        event = json.loads(text[6:])
-                    except json.JSONDecodeError:
-                        continue
+                tool_index: Dict[int, int] = {}   # content block index -> tool call index
+                async for event in self._sse_json(resp):
                     etype = event.get("type")
                     if etype == "content_block_delta":
-                        yield event.get("delta", {}).get("text", "")
+                        delta = event.get("delta", {})
+                        if delta.get("type") == "input_json_delta":
+                            idx = tool_index.get(event.get("index", 0))
+                            if idx is not None and delta.get("partial_json"):
+                                yield {"tool_calls": [{"index": idx, "function": {
+                                    "arguments": delta["partial_json"]}}]}
+                        elif delta.get("text"):
+                            yield delta["text"]
+                    elif etype == "content_block_start":
+                        block = event.get("content_block", {})
+                        if block.get("type") == "tool_use":
+                            idx = tool_index.setdefault(event.get("index", 0), len(tool_index))
+                            yield {"tool_calls": [{"index": idx, "id": block.get("id", ""),
+                                                   "type": "function",
+                                                   "function": {"name": block.get("name", ""),
+                                                                "arguments": ""}}]}
                     elif etype == "message_start":
                         u = event.get("message", {}).get("usage", {})
                         meta.usage["prompt_tokens"] = u.get("input_tokens", 0)
@@ -672,25 +815,17 @@ class NeuralBrain:
                             meta.usage["completion_tokens"] = u["output_tokens"]
                         stop = event.get("delta", {}).get("stop_reason")
                         if stop:
-                            meta.finish_reason = "length" if stop == "max_tokens" else stop
+                            meta.finish_reason = self._ANTHROPIC_FINISH.get(stop, stop)
                     elif etype == "error":
                         raise RuntimeError(f"Anthropic stream error: {event.get('error', {}).get('message', event)}")
 
         elif model.provider == ProviderType.OLLAMA:
             # Native Ollama streaming — faster than OpenAI-compatible format
-            endpoint = self._ollama_endpoint(model)
-            model_name = model.id.replace("ollama/", "")
-            messages = []
-            if req.system: messages.append({"role": "system", "content": req.system})
-            messages.extend(req.messages)
-            body = {"model": model_name, "messages": messages, "stream": True,
-                    "keep_alive": "5m",
-                    "options": {"temperature": req.temperature, "num_predict": req.max_tokens,
-                                "num_thread": 0}}
+            url, body = self._ollama_request(model, req, stream=True)
             session = await self._get_session("ollama")
-            async with session.post(f"{endpoint}/api/chat", json=body,
-                                    timeout=aiohttp.ClientTimeout(total=300)) as resp:
+            async with session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=300)) as resp:
                 await self._raise_for_stream_status(resp, "Ollama")
+                n_calls = 0
                 async for line in resp.content:
                     text = line.decode("utf-8").strip()
                     if not text:
@@ -701,9 +836,15 @@ class NeuralBrain:
                         continue
                     if chunk.get("error"):
                         raise RuntimeError(f"Ollama stream error: {chunk['error']}")
-                    content = chunk.get("message", {}).get("content", "")
-                    if content:
-                        yield content
+                    message = chunk.get("message", {})
+                    if message.get("content"):
+                        yield message["content"]
+                    if message.get("tool_calls"):      # Ollama sends each call whole
+                        calls = tool_format.from_ollama_calls(message["tool_calls"])
+                        for c in calls:
+                            c["index"] = n_calls
+                            n_calls += 1
+                        yield {"tool_calls": calls}
                     if chunk.get("done", False):
                         meta.usage["prompt_tokens"] = chunk.get("prompt_eval_count", 0)
                         meta.usage["completion_tokens"] = chunk.get("eval_count", 0)
@@ -711,40 +852,27 @@ class NeuralBrain:
                         break
 
         elif model.provider == ProviderType.GOOGLE:
-            # Gemini has its own streaming protocol, which this gateway does not
-            # speak yet (the OpenAI-style call below used a wrong URL and never
-            # worked). Answer in one piece rather than fail.
-            full = await self._call_google(model, req)
-            meta.usage.update(full.usage)
-            meta.finish_reason = full.finish_reason
-            yield full.content
+            url, headers, body = self._google_request(model, req, stream=True)
+            session = await self._get_session("google")
+            async with session.post(url, headers=headers, json=body) as resp:
+                await self._raise_for_stream_status(resp, "Google")
+                async for event in self._sse_json(resp):
+                    if event.get("error"):
+                        raise RuntimeError(f"Google stream error: {event['error'].get('message', event['error'])}")
+                    text, finish = self._google_read(event)
+                    if event.get("usageMetadata"):
+                        meta.usage.update(self._google_usage(event))
+                    if finish:
+                        meta.finish_reason = finish
+                    if text:
+                        yield text
 
         else:
-            provider = self.providers.get(model.provider)
-            base_url = model.endpoint or (provider.base_url if provider else "https://api.openai.com/v1")
-            key = (provider.api_key if provider else "") or os.getenv(model.api_key_env, "")
-            messages = []
-            if req.system: messages.append({"role": "system", "content": req.system})
-            messages.extend(req.messages)
-            model_id = model.id.split("/")[-1] if "/" in model.id else model.id
-            body = {"model": model_id, "messages": messages, "temperature": req.temperature,
-                    "max_tokens": req.max_tokens, "stream": True}
-            if model.provider in self._STREAM_USAGE_PROVIDERS:
-                body["stream_options"] = {"include_usage": True}
-            headers = {"Content-Type": "application/json"}
-            if key: headers["Authorization"] = f"Bearer {key}"
-            if provider and provider.headers: headers.update(provider.headers)
+            url, headers, body = self._openai_request(model, req, stream=True)
             session = await self._get_session(model.provider.value)
-            async with session.post(f"{base_url}/chat/completions", headers=headers, json=body) as resp:
+            async with session.post(url, headers=headers, json=body) as resp:
                 await self._raise_for_stream_status(resp, model.provider.value)
-                async for line in resp.content:
-                    text = line.decode("utf-8").strip()
-                    if not text.startswith("data: ") or text == "data: [DONE]":
-                        continue
-                    try:
-                        chunk = json.loads(text[6:])
-                    except json.JSONDecodeError:
-                        continue
+                async for chunk in self._sse_json(resp):
                     if chunk.get("error"):
                         err = chunk["error"]
                         raise RuntimeError(f"{model.provider.value} stream error: "
@@ -759,9 +887,11 @@ class NeuralBrain:
                         continue
                     if choices[0].get("finish_reason"):
                         meta.finish_reason = choices[0]["finish_reason"]
-                    delta = (choices[0].get("delta") or {}).get("content", "")
-                    if delta:
-                        yield delta
+                    delta = choices[0].get("delta") or {}
+                    if delta.get("tool_calls"):
+                        yield {"tool_calls": delta["tool_calls"]}
+                    if delta.get("content"):
+                        yield delta["content"]
 
     @staticmethod
     def _ollama_endpoint(model: ModelConfig) -> str:

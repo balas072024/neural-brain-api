@@ -20,8 +20,12 @@ class SmartRouter:
             candidates = [m for m in candidates if
                          all(cap in m.capabilities for cap in req.required_capabilities)]
         if req.max_cost_per_request > 0:
-            estimated_tokens = req.max_tokens + sum(len(m.get("content", "")) for m in req.messages) * 1.3
-            candidates = [m for m in candidates if
+            # content can be None (tool calls) or a list of parts, not just text
+            estimated_tokens = req.max_tokens + sum(
+                len(m["content"]) if isinstance(m.get("content"), str) else 0
+                for m in req.messages) * 1.3
+            # an unknown price cannot be shown to fit a budget
+            candidates = [m for m in candidates if m.price_known and
                          (m.cost_per_1k_input * estimated_tokens / 1000 +
                           m.cost_per_1k_output * req.max_tokens / 1000) <= req.max_cost_per_request]
         if req.provider:
@@ -35,7 +39,9 @@ class SmartRouter:
 
         strategy = req.routing_strategy
         if strategy == RoutingStrategy.CHEAPEST:
-            candidates.sort(key=lambda m: m.cost_per_1k_input + m.cost_per_1k_output)
+            # unknown price is not the same as free: those go last
+            candidates.sort(key=lambda m: (not m.price_known,
+                                           m.cost_per_1k_input + m.cost_per_1k_output))
         elif strategy == RoutingStrategy.FASTEST:
             candidates.sort(key=lambda m: (m.avg_latency_ms if m.avg_latency_ms > 0 else 999999))
         elif strategy == RoutingStrategy.BEST_QUALITY:
