@@ -342,13 +342,23 @@ curl http://localhost:8200/api/v1/audio/speech -H "Content-Type: application/jso
 
 `GET /api/v1/audio/capabilities` lists what is configured. Conversations on the screen are kept in memory only and are gone when the page reloads.
 
+## Checking a running gateway
+
+```bash
+python scripts/smoke_test.py                         # against http://127.0.0.1:8200
+python scripts/smoke_test.py --model ollama/qwen3:14b --audio clip.webm --expect "some words"
+python scripts/smoke_test.py --url https://brain.example.com --key YOUR_KEY
+```
+
+Sends real requests to your real models and prints PASS, FAIL or SKIP for each: answers, cache, streaming, tool calls, ensemble, feedback, usage, access control, the chat screen and speech. Standard library only, so it runs anywhere Python does.
+
 ## Tool calling
 
 Send tools the OpenAI way (`tools`, `tool_choice`, then `role: "tool"` results) and get `tool_calls` back in the OpenAI shape, whichever provider answers. Neural Brain translates for Anthropic and Ollama. Bare `{name, description, parameters}` and Anthropic-style `input_schema` definitions are accepted too.
 
 ```python
 from openai import OpenAI
-client = OpenAI(base_url="http://localhost:8200/api/v1", api_key="your-key-or-anything-locally")
+client = OpenAI(base_url="http://localhost:8200/api/v1", api_key="your-access-key")  # with no keys configured, any placeholder works locally
 resp = client.chat.completions.create(
     model="ollama/qwen3:8b",
     messages=[{"role": "user", "content": "Weather in Abu Dhabi?"}],

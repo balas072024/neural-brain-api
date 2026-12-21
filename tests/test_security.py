@@ -206,3 +206,26 @@ def test_an_explicitly_allowed_origin_may_use_local_mode(monkeypatch):
 def test_keys_still_work_from_any_origin_or_host(keys):
     c = TestClient(app, client=REMOTE, base_url="https://brain.example.com")
     assert c.get("/api/status", headers={**EVIL, **bearer("client-one")}).status_code == 200
+
+
+# ── OpenAI-style clients always send a key ──
+
+def test_a_placeholder_key_is_ignored_when_no_keys_are_configured():
+    """The OpenAI SDK, OpenClaw and friends cannot be told to send no key. In
+    keyless local mode that placeholder must not lock them out."""
+    c = client(LOCAL)
+    assert c.get("/api/status", headers=bearer("sk-placeholder")).status_code == 200
+    assert c.get("/api/status", headers={"x-api-key": "anything"}).status_code == 200
+    assert c.post("/api/cache/clear", headers=bearer("sk-placeholder")).status_code == 200
+
+
+def test_a_placeholder_key_buys_nothing_for_a_remote_or_browser_caller():
+    assert client(REMOTE).get("/api/status", headers=bearer("sk-placeholder")).status_code == 401
+    assert client(REMOTE).post("/api/cache/clear", headers=bearer("sk-placeholder")).status_code == 401
+    local = client(LOCAL)
+    assert local.get("/api/status", headers={**bearer("sk-placeholder"), **EVIL}).status_code == 401
+    assert local.get("/api/status", headers={**bearer("x"), "X-Forwarded-For": "198.51.100.9"}).status_code == 401
+
+
+def test_once_keys_exist_a_wrong_key_is_still_refused_locally(keys):
+    assert client(LOCAL).get("/api/status", headers=bearer("sk-placeholder")).status_code == 401
