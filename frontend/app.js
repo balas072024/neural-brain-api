@@ -305,7 +305,8 @@
       headers: headers({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         model: settings.model || '', messages: history.slice(), system: system, stream: true,
-        max_tokens: opts.spoken ? 700 : 4096
+        max_tokens: opts.spoken ? 700 : 4096,
+        think: opts.spoken ? false : undefined      // a spoken reply should start at once
       })
     }).then(function (response) {
       if (!response.ok || !response.body) {

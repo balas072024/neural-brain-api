@@ -161,6 +161,13 @@ def authorize(conn: HTTPConnection, role: str, allow_query: bool = False) -> str
     ckeys = client_keys()
     key = presented_key(conn, allow_query=allow_query)
 
+    if key and not akey and not ckeys:
+        # No keys are configured, so there is nothing for a key to match.
+        # OpenAI-style clients always send one (their SDKs refuse to start
+        # without it), usually a placeholder. Ignore it and decide on where
+        # the request comes from, exactly as if no key had been sent.
+        key = ""
+
     if key:
         if _matches(key, akey):
             return "admin"

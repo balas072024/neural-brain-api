@@ -165,6 +165,8 @@ class ChatRequest(BaseModel):
     response_format: Optional[Dict] = None
     stop: Union[str, List[str], None] = None
     top_p: float = 1.0
+    think: Optional[bool] = None           # false = answer directly, skip the model's "thinking"
+    reasoning_effort: Optional[str] = None  # OpenAI's name; "none" or "minimal" means think=false
     product: str = ""
     routing_strategy: str = "local_first"
     required_capabilities: List[str] = []
@@ -344,6 +346,8 @@ async def chat_completions(request: Request, body: ChatRequest):
         tool_choice=body.tool_choice, response_format=body.response_format,
         top_p=body.top_p,
         stop=[body.stop] if isinstance(body.stop, str) else (body.stop or []),
+        think=body.think if body.think is not None else (
+            False if (body.reasoning_effort or "").lower() in ("none", "minimal") else None),
     )
     if qtype:
         req._query_type = qtype
@@ -368,6 +372,8 @@ async def chat_completions(request: Request, body: ChatRequest):
         if resp.tool_calls:
             message["tool_calls"] = resp.tool_calls
             message["content"] = resp.content or None
+        if resp.reasoning:
+            message["reasoning_content"] = resp.reasoning
         return {
             "id": resp.id, "object": "chat.completion", "model": resp.model,
             "provider": resp.provider,
