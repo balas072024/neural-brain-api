@@ -11,10 +11,11 @@ v4.0 FEATURES:
 """
 import os
 import json
+import time
 import asyncio
 import logging
 from datetime import datetime
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 from contextlib import asynccontextmanager
 
 # ── Load .env FIRST (before any imports that use env vars) ──
@@ -32,16 +33,17 @@ if os.path.exists(env_path):
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.brain import (
     NeuralBrain, CompletionRequest, CompletionResponse, EmbeddingRequest,
-    ProviderType, ModelCapability, RoutingStrategy, brain
+    ProviderType, ModelCapability, RoutingStrategy, StreamResult, brain
 )
-from core.ensemble import EnsembleEngine
+from core.ensemble import EnsembleEngine, STREAMABLE_MODES
+from api import security
 
 logger = logging.getLogger("neural-brain.api")
 
@@ -82,6 +84,20 @@ async def lifespan(app: FastAPI):
                     await brain.quantization.scan_models()
         asyncio.create_task(_background_pull())
 
+    # Optional: reconcile the built-in catalog with what providers serve today.
+    if os.getenv("NEURAL_BRAIN_SYNC_MODELS", "false").strip().lower() in ("1", "true", "yes", "on"):
+        async def _sync_catalog():
+            for ptype, cfg in list(brain.providers.items()):
+                if cfg.is_local or not cfg.api_key:
+                    continue
+                try:
+                    report = await brain.sync_provider_models(ptype.value)
+                    logger.info(f"Catalog sync {ptype.value}: +{len(report['added'])} new, "
+                                f"{len(report['catalog_not_listed'])} not listed")
+                except Exception as e:
+                    logger.warning(f"Catalog sync {ptype.value} failed: {e}")
+        asyncio.create_task(_sync_catalog())
+
     # Background task: periodic learning data save
     async def _periodic_save():
         while True:
@@ -99,6 +115,7 @@ async def lifespan(app: FastAPI):
     v4 = status.get("v4_engines", {})
     logger.info(f"v4.0 engines: learning={v4.get('self_learning')}, quant={v4.get('quantization')}, distill={v4.get('distillation')}")
     logger.info(f"Performance target: <2s quality responses")
+    logger.info(f"Access control: {security.auth_mode()}")
     yield
     # Cleanup: save learning data and close connections
     await brain.close()
@@ -113,10 +130,23 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_credentials=True,
-    allow_methods=["*"], allow_headers=["*"],
-)
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    """Default-deny access control. Rules live in api/security.py."""
+    role = security.required_role(request.method, request.url.path)
+    if role is not None:
+        try:
+            security.authorize(request, role)
+        except security.AuthError as e:
+            return JSONResponse(
+                {"error": {"message": e.detail, "type": "authentication_error"}},
+                status_code=e.status_code, headers={"WWW-Authenticate": "Bearer"},
+            )
+    return await call_next(request)
+
+
+# Added after the auth middleware so it wraps it: 401s still carry CORS headers.
+app.add_middleware(CORSMiddleware, **security.cors_settings())
 
 
 # ═══ Request/Response Models ═══
@@ -130,6 +160,10 @@ class ChatRequest(BaseModel):
     max_tokens: int = 4096
     stream: bool = False
     tools: List[Dict] = []
+    tool_choice: Any = "auto"
+    response_format: Optional[Dict] = None
+    stop: Union[str, List[str], None] = None
+    top_p: float = 1.0
     product: str = ""
     routing_strategy: str = "local_first"
     required_capabilities: List[str] = []
@@ -205,6 +239,7 @@ async def health():
 async def status():
     base = brain.get_status()
     base["ensemble"] = ensemble.get_stats()
+    base["auth"] = security.auth_mode()
     return base
 
 @app.get("/api/usage")
@@ -220,6 +255,8 @@ async def product_usage(product: str):
 #  Core: Chat Completion (OpenAI-compatible) + Ensemble Support
 # ═══════════════════════════════════════════════════════════════
 
+LOG_PROMPTS = os.getenv("NEURAL_BRAIN_LOG_PROMPTS", "false").strip().lower() in ("1", "true", "yes", "on")
+
 ENSEMBLE_MODEL_IDS = {
     "ensemble", "ensemble/smart", "ensemble/consensus", "ensemble/chain",
     "ensemble/fastest", "ensemble/strongest",
@@ -228,13 +265,27 @@ ENSEMBLE_MODEL_IDS = {
 
 @app.post("/api/v1/chat/completions")
 async def chat_completions(request: Request, body: ChatRequest):
-    # Log request for debugging OpenClaw integration
-    msg_preview = str(body.messages)[:300] if body.messages else 'EMPTY'
-    logger.warning(f"[INCOMING] model={body.model!r} msgs={len(body.messages)} stream={body.stream} temp={body.temperature} max_tokens={body.max_tokens} routing={body.routing_strategy}")
-    logger.warning(f"[INCOMING MSGS] {msg_preview}")
+    # Metadata only. Prompt text is private: it is logged only when
+    # NEURAL_BRAIN_LOG_PROMPTS=true, and then at DEBUG level.
+    logger.info(f"[INCOMING] model={body.model!r} msgs={len(body.messages)} stream={body.stream} temp={body.temperature} max_tokens={body.max_tokens} routing={body.routing_strategy}")
+    if LOG_PROMPTS:
+        logger.debug(f"[INCOMING MSGS] {str(body.messages)[:300]}")
     model_lower = (body.model or "").lower().strip()
 
-    if model_lower in ENSEMBLE_MODEL_IDS or model_lower.startswith("ensemble"):
+    is_ensemble = model_lower in ENSEMBLE_MODEL_IDS or model_lower.startswith("ensemble")
+    uses_tools = bool(body.tools) or any(
+        m.get("role") == "tool" or m.get("tool_calls") for m in body.messages)
+    preferred: List[str] = []
+    if is_ensemble and uses_tools:
+        # A tool conversation has to stay with one model and keep its tool
+        # messages intact, so the ensemble only picks the specialist here.
+        qtype, _conf, ranked = ensemble.plan_stream(body.messages, body.system, "smart")
+        body.model, preferred = ranked[0], ranked[1:]
+        is_ensemble = False
+    else:
+        qtype = ""
+
+    if is_ensemble:
         if "/" in model_lower:
             mode = model_lower.split("/", 1)[1]
         elif model_lower in ("neural-brain-auto", "neural-brain-ensemble"):
@@ -242,27 +293,18 @@ async def chat_completions(request: Request, body: ChatRequest):
         else:
             mode = "smart"
 
-        # Handle streaming for ensemble (OpenClaw sends stream=true by default)
+        # Streaming (OpenClaw sends stream=true by default). Single-model modes
+        # stream token by token; consensus and chain must finish before replying.
         if body.stream:
-            async def _ensemble_stream():
-                try:
-                    result = await ensemble.complete(
-                        messages=body.messages, system=body.system,
-                        temperature=body.temperature, max_tokens=body.max_tokens,
-                        mode=mode,
-                    )
-                    logger.warning(f"[ENSEMBLE STREAM] model={result.model_used} type={result.query_type} len={len(result.content)} latency={result.latency_ms:.0f}ms")
-                    # Send content as a single SSE chunk
-                    data = json.dumps({"choices": [{"delta": {"role": "assistant", "content": result.content}}]})
-                    yield f"data: {data}\n\n"
-                    yield "data: [DONE]\n\n"
-                except Exception as e:
-                    logger.error(f"[ENSEMBLE STREAM ERROR] {e}")
-                    yield f"data: {json.dumps({'error': str(e)})}\n\n"
-            return StreamingResponse(
-                _ensemble_stream(), media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
+            if mode in STREAMABLE_MODES:
+                result = StreamResult()
+                chunks = ensemble.stream(
+                    messages=body.messages, system=body.system,
+                    temperature=body.temperature, max_tokens=body.max_tokens,
+                    mode=mode, result=result,
+                )
+                return _sse(_stream_events(chunks, result, provider="ensemble"))
+            return _sse(_buffered_ensemble_events(body, mode))
 
         try:
             result = await ensemble.complete(
@@ -270,7 +312,7 @@ async def chat_completions(request: Request, body: ChatRequest):
                 temperature=body.temperature, max_tokens=body.max_tokens,
                 mode=mode,
             )
-            logger.warning(f"[ENSEMBLE RESULT] model={result.model_used} type={result.query_type} len={len(result.content)} latency={result.latency_ms:.0f}ms")
+            logger.info(f"[ENSEMBLE RESULT] model={result.model_used} type={result.query_type} len={len(result.content)} latency={result.latency_ms:.0f}ms")
             return {
                 "id": f"ensemble-{id(result)}", "object": "chat.completion",
                 "model": result.model_used,
@@ -280,8 +322,8 @@ async def chat_completions(request: Request, body: ChatRequest):
                     "message": {"role": "assistant", "content": result.content},
                     "finish_reason": "stop",
                 }],
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-                "cost_usd": 0.0,
+                "usage": result.usage,
+                "cost_usd": result.cost,
                 "latency_ms": round(result.latency_ms, 1),
                 "cached": False,
                 "ensemble_info": {
@@ -298,7 +340,12 @@ async def chat_completions(request: Request, body: ChatRequest):
         messages=body.messages, model=body.model, provider=body.provider,
         system=body.system, temperature=body.temperature, max_tokens=body.max_tokens,
         stream=body.stream, tools=body.tools, product=body.product, tags=body.tags,
+        tool_choice=body.tool_choice, response_format=body.response_format,
+        top_p=body.top_p,
+        stop=[body.stop] if isinstance(body.stop, str) else (body.stop or []),
     )
+    if qtype:
+        req._query_type = qtype
     try:
         req.routing_strategy = RoutingStrategy(body.routing_strategy)
     except ValueError:
@@ -311,32 +358,105 @@ async def chat_completions(request: Request, body: ChatRequest):
     req.max_cost_per_request = body.max_cost_per_request
 
     if body.stream:
-        return StreamingResponse(
-            _stream_response(req), media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        result = StreamResult()
+        return _sse(_stream_events(
+            brain.complete_stream(req, result=result, preferred=preferred), result))
     try:
-        resp = await brain.complete(req)
+        resp = await brain.complete(req, preferred=preferred)
+        message: Dict[str, Any] = {"role": "assistant", "content": resp.content}
+        if resp.tool_calls:
+            message["tool_calls"] = resp.tool_calls
+            message["content"] = resp.content or None
         return {
             "id": resp.id, "object": "chat.completion", "model": resp.model,
             "provider": resp.provider,
-            "choices": [{"index": 0, "message": {"role": "assistant", "content": resp.content},
+            "choices": [{"index": 0, "message": message,
                         "finish_reason": resp.finish_reason}],
             "usage": resp.usage, "cost_usd": resp.cost,
             "latency_ms": round(resp.latency_ms, 1), "cached": resp.cached,
+            # Send this back to /api/v1/learning/feedback to rate the answer.
+            "request_id": resp.request_id,
         }
     except Exception as e:
         raise HTTPException(500, f"Completion failed: {str(e)}")
 
 
-async def _stream_response(req: CompletionRequest):
+def _sse(events):
+    return StreamingResponse(
+        events, media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _event(payload: Dict) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def _error_events(e: Exception):
+    yield _event({"error": {"message": str(e), "type": "upstream_error"}})
+    yield "data: [DONE]\n\n"
+
+
+async def _stream_events(chunks, result: StreamResult, provider: str = ""):
+    """OpenAI-style chat.completion.chunk events: content deltas, a final chunk
+    with finish_reason, then one usage chunk (tokens, cost, request_id)."""
+    created = int(time.time())
+
+    def chunk_event(delta: Dict, finish_reason=None) -> str:
+        return _event({
+            "id": f"chatcmpl-{result.request_id}", "object": "chat.completion.chunk",
+            "created": created, "model": result.model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        })
+
     try:
-        async for chunk in brain.complete_stream(req):
-            data = json.dumps({"choices": [{"delta": {"content": chunk}}]})
-            yield f"data: {data}\n\n"
+        first = True
+        async for item in chunks:
+            # str = text; dict = {"tool_calls": [...]} already in OpenAI delta shape
+            delta = dict(item) if isinstance(item, dict) else {"content": item}
+            if first:
+                delta["role"] = "assistant"
+                first = False
+            yield chunk_event(delta)
+        yield chunk_event({}, finish_reason=result.finish_reason or "stop")
+        yield _event({
+            "id": f"chatcmpl-{result.request_id}", "object": "chat.completion.chunk",
+            "created": created, "model": result.model, "choices": [],
+            "usage": result.usage, "provider": provider or result.provider,
+            "cost_usd": result.cost, "latency_ms": round(result.latency_ms, 1),
+            "ttft_ms": round(result.ttft_ms, 1),
+            # Send this back to /api/v1/learning/feedback to rate the answer.
+            "request_id": result.request_id,
+        })
         yield "data: [DONE]\n\n"
     except Exception as e:
-        yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        logger.error(f"[STREAM ERROR] {e}")
+        for ev in _error_events(e):
+            yield ev
+
+
+async def _buffered_ensemble_events(body, mode: str):
+    """consensus / chain: several models must finish before there is an answer,
+    so the reply arrives as one chunk - with real usage attached."""
+    try:
+        r = await ensemble.complete(
+            messages=body.messages, system=body.system,
+            temperature=body.temperature, max_tokens=body.max_tokens, mode=mode,
+        )
+    except Exception as e:
+        logger.error(f"[ENSEMBLE STREAM ERROR] {e}")
+        for ev in _error_events(e):
+            yield ev
+        return
+    logger.info(f"[ENSEMBLE STREAM] model={r.model_used} type={r.query_type} len={len(r.content)} latency={r.latency_ms:.0f}ms")
+    base = {"id": f"ensemble-{id(r)}", "object": "chat.completion.chunk",
+            "created": int(time.time()), "model": r.model_used}
+    yield _event({**base, "choices": [{"index": 0, "finish_reason": None,
+                                       "delta": {"role": "assistant", "content": r.content}}]})
+    yield _event({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    yield _event({**base, "choices": [], "usage": r.usage, "provider": "ensemble",
+                  "cost_usd": r.cost, "latency_ms": round(r.latency_ms, 1)})
+    yield "data: [DONE]\n\n"
 
 
 # ═══ Ensemble-Specific Endpoints ═══
@@ -469,6 +589,17 @@ async def setup_provider(body: ProviderSetup):
     config = brain.configure_provider(body.provider, api_key=body.api_key, base_url=body.base_url)
     return {"provider": body.provider, "configured": True, "models": len(config.models)}
 
+@app.post("/api/providers/{provider}/sync")
+async def sync_provider(provider: str, disable_missing: bool = False):
+    """Ask a provider which models it serves now: add new ones, report (or
+    disable) catalog entries it no longer lists. Admin only."""
+    try:
+        return await brain.sync_provider_models(provider, disable_missing=disable_missing)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except Exception as e:
+        raise HTTPException(502, f"Sync failed: {e}")
+
 @app.post("/api/providers/ollama/discover")
 async def discover_ollama():
     models = await brain.discover_ollama_models()
@@ -504,9 +635,7 @@ async def cache_stats():
 
 @app.post("/api/cache/clear")
 async def clear_cache():
-    brain.cache.cache.clear()
-    brain.cache.hits = 0
-    brain.cache.misses = 0
+    brain.cache.clear()
     return {"cleared": True}
 
 
@@ -538,7 +667,7 @@ async def learning_rankings(query_type: str):
     return {"query_type": query_type, "rankings": [{"model": m, "score": round(s, 3)} for m, s in ranked]}
 
 class FeedbackRequest(BaseModel):
-    model_id: str
+    model_id: str = ""          # optional when request_id is given
     query_type: str = "general"
     positive: bool
     request_id: str = ""
@@ -549,11 +678,19 @@ async def submit_feedback(body: FeedbackRequest):
     """Submit user feedback to improve model routing."""
     if not brain.learning:
         return {"error": "Self-learning engine not available"}
+    model_id, query_type = body.model_id, body.query_type
+    known = brain.lookup_request(body.request_id) if body.request_id else None
+    if known:
+        # The gateway knows which model answered; trust that over the client's guess.
+        model_id, query_type = known
+    if not model_id:
+        raise HTTPException(400, "Send a request_id from a recent completion, or a model_id.")
     brain.learning.record_feedback(
-        model_id=body.model_id, query_type=body.query_type,
+        model_id=model_id, query_type=query_type,
         positive=body.positive, request_id=body.request_id, details=body.details,
     )
-    return {"recorded": True, "model": body.model_id, "positive": body.positive}
+    return {"recorded": True, "model": model_id, "query_type": query_type,
+            "positive": body.positive}
 
 @app.post("/api/v1/learning/save")
 async def save_learning():
@@ -726,6 +863,13 @@ async def distillation_datasets():
 
 @app.websocket("/ws")
 async def websocket_chat(ws: WebSocket):
+    # HTTP middleware does not see WebSockets. Browsers cannot set headers on
+    # the handshake, so ?api_key= is accepted here (and only here).
+    try:
+        security.authorize(ws, "client", allow_query=True)
+    except security.AuthError:
+        await ws.close(code=1008)
+        return
     await ws.accept()
     try:
         while True:
@@ -736,10 +880,25 @@ async def websocket_chat(ws: WebSocket):
                     product=data.get("product", ""), system=data.get("system", ""),
                     temperature=data.get("temperature", 0.7),
                     max_tokens=data.get("max_tokens", 4096), stream=True,
+                    tools=data.get("tools", []), tool_choice=data.get("tool_choice", "auto"),
                 )
-                async for chunk in brain.complete_stream(req):
-                    await ws.send_text(json.dumps({"type": "chunk", "content": chunk}))
-                await ws.send_text(json.dumps({"type": "done"}))
+                result = StreamResult()
+                try:
+                    async for chunk in brain.complete_stream(req, result=result):
+                        if isinstance(chunk, dict):
+                            await ws.send_text(json.dumps({"type": "tool_calls", **chunk}))
+                        else:
+                            await ws.send_text(json.dumps({"type": "chunk", "content": chunk}))
+                except WebSocketDisconnect:
+                    raise
+                except Exception as e:
+                    await ws.send_text(json.dumps({"type": "error", "message": str(e)}))
+                    continue
+                await ws.send_text(json.dumps({
+                    "type": "done", "model": result.model, "usage": result.usage,
+                    "cost_usd": result.cost, "request_id": result.request_id,
+                    "finish_reason": result.finish_reason,
+                    "tool_calls": result.tool_calls}))
             elif data.get("type") == "ping":
                 await ws.send_text(json.dumps({"type": "pong"}))
     except WebSocketDisconnect:
@@ -757,4 +916,7 @@ if os.path.exists(frontend_dir):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8200, log_level="info")
+    # Loopback by default. Set NEURAL_BRAIN_HOST=0.0.0.0 to serve the network,
+    # and set NEURAL_BRAIN_API_KEYS first - without keys only loopback is served.
+    uvicorn.run(app, host=os.getenv("NEURAL_BRAIN_HOST", "127.0.0.1"),
+                port=int(os.getenv("NEURAL_BRAIN_PORT", "8200")), log_level="info")

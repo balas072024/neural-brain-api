@@ -2,7 +2,10 @@ services:
   neural-brain:
     build: .
     ports:
-      - "8200:8200"
+      # Published on this machine only. To serve your network, change to
+      # "8200:8200". Either way, set NEURAL_BRAIN_API_KEYS in .env: inside
+      # Docker no caller is loopback, so requests without a key are refused.
+      - "127.0.0.1:8200:8200"
     env_file:
       - .env
     environment:

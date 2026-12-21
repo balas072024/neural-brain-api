@@ -1,5 +1,6 @@
 # Environment & Secrets
 .env
+models.json
 *.env.local
 
 # Python
@@ -27,9 +28,15 @@ Thumbs.db
 *.log
 logs/
 
-# Data
+# Data (runtime state: learned routing weights, feedback, datasets)
 *.db
 *.sqlite
+data/
 
 # Setup script (not needed in repo)
 setup.bat
+
+# Test artefacts
+.coverage
+.pytest_cache/
+htmlcov/

@@ -75,7 +75,7 @@ class SelfLearningEngine:
     MIN_REQUESTS_FOR_TRUST = 5
 
     def __init__(self, data_dir: str = None):
-        self.data_dir = data_dir or os.path.join(
+        self.data_dir = data_dir or os.getenv("NEURAL_BRAIN_DATA_DIR") or os.path.join(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data"
         )
         os.makedirs(self.data_dir, exist_ok=True)
@@ -149,6 +149,25 @@ class SelfLearningEngine:
         })
         if len(self._recent_events) > 500:
             self._recent_events = self._recent_events[-250:]
+
+    def record_quality(self, model_id: str, query_type: str, score: float,
+                       source: str = "judge"):
+        """Fold an out-of-band quality grade (0..1) into the quality EMA.
+
+        Used by the sampled LLM judge. Does not count as a request."""
+        score = max(0.0, min(1.0, float(score)))
+        perf = self._get_or_create(model_id, query_type)
+        perf.ema_quality = (
+            (1 - self.QUALITY_DECAY) * perf.ema_quality + self.QUALITY_DECAY * score
+        )
+        perf.avg_quality_score = perf.ema_quality
+        perf.routing_weight = self._compute_weight(perf)
+        self._update_rankings(query_type)
+        self._recent_events.append({
+            "model": model_id, "query_type": query_type, "quality": round(score, 3),
+            "source": source, "weight": round(perf.routing_weight, 3),
+            "timestamp": time.time(),
+        })
 
     def record_feedback(self, model_id: str, query_type: str, positive: bool,
                         request_id: str = "", details: str = ""):

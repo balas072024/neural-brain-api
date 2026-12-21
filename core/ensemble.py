@@ -10,6 +10,7 @@ v3.0: Self-learning integration — specialist rankings adapt based on
 observed latency, quality, and user feedback.
 """
 
+import contextvars
 import asyncio
 import time
 import re
@@ -23,6 +24,24 @@ logger = logging.getLogger("neural-brain.ensemble")
 # ═══════════════════════════════════════════════
 #  QUERY CLASSIFICATION
 # ═══════════════════════════════════════════════
+
+# Query type of the request being served. A ContextVar, not an instance
+# attribute: concurrent requests must not overwrite each other's type.
+_current_query_type: contextvars.ContextVar = contextvars.ContextVar(
+    "neural_brain_query_type", default="general")
+# Token and cost totals for the request being served. Every model consulted
+# (specialist, second opinion, judge, refiner) adds to the same dict.
+_usage_acc: contextvars.ContextVar = contextvars.ContextVar(
+    "neural_brain_ensemble_usage", default=None)
+
+# Modes that answer from a single model and can therefore stream for real.
+# consensus and chain need complete answers before they can reply.
+STREAMABLE_MODES = ("smart", "fastest", "strongest")
+
+STRONGEST_MODELS = ["ollama/qwen3:32b", "ollama/gemma3:27b", "ollama/deepseek-r1:32b",
+                    "ollama/qwen2.5-coder:32b", "ollama/glm-4.7-flash",
+                    "ollama/qwen3:14b", "ollama/phi4", "ollama/qwen3:8b"]
+
 
 class QueryType:
     CODE = "code"
@@ -244,6 +263,8 @@ class EnsembleResult:
     models_consulted: List[str]
     verified: bool = False
     verification_model: str = ""
+    usage: Dict = field(default_factory=dict)   # summed over every model consulted
+    cost: float = 0.0
 
 
 class EnsembleEngine:
@@ -259,6 +280,18 @@ class EnsembleEngine:
             "ensemble_calls": 0,
             "single_calls": 0,
         }
+
+    @staticmethod
+    def _size_rank(model_id: str) -> float:
+        m = re.search(r"(\d+(?:\.\d+)?)b\b", model_id.split(":", 1)[-1].lower())
+        return -float(m.group(1)) if m else 1.0
+
+    def _usable(self, model_id: str) -> bool:
+        """In the catalog, enabled and - for Ollama - actually installed."""
+        check = getattr(self.brain, "is_available", None)
+        if check is not None:
+            return check(model_id)
+        return model_id in self.brain.models and self.brain.models[model_id].enabled
 
     def classify_query(self, messages: List[Dict], system: str = "") -> ClassificationResult:
         user_text = ""
@@ -302,10 +335,15 @@ class EnsembleEngine:
             confidence = scores[best_type] / total if total > 0 else 0.5
 
         specialists = SPECIALIST_MODELS.get(best_type, SPECIALIST_MODELS[QueryType.GENERAL])
-        available = [m for m in specialists if m in self.brain.models and self.brain.models[m].enabled]
+        available = [m for m in specialists if self._usable(m)]
         if not available:
-            available = [m.id for m in self.brain.models.values()
-                        if m.provider.value == "ollama" and m.enabled]
+            # None of the catalog's specialists is installed here. Use what is,
+            # larger models first (size read from tags like "27b"); names with
+            # no size - custom or fine-tuned models - go last.
+            available = sorted(
+                (m.id for m in self.brain.models.values()
+                 if m.provider.value == "ollama" and self._usable(m.id)),
+                key=self._size_rank)
 
         # v3.0: Rerank using learned performance data if available
         if hasattr(self.brain, 'learning') and self.brain.learning:
@@ -325,13 +363,59 @@ class EnsembleEngine:
     async def complete(self, messages: List[Dict], system: str = "",
                        temperature: float = 0.7, max_tokens: int = 8192,
                        mode: str = "smart", verify: bool = False, **kwargs) -> EnsembleResult:
+        acc = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0, "cost": 0.0}
+        _usage_acc.set(acc)
+        result = await self._complete(messages, system, temperature, max_tokens,
+                                      mode, verify, **kwargs)
+        result.cost = acc.pop("cost")
+        result.usage = acc
+        return result
+
+    def plan_stream(self, messages: List[Dict], system: str = "", mode: str = "smart"):
+        """Pick the models for a streamed answer: (query_type, confidence, [model ids]).
+        The first id is tried first; the rest are fallbacks, in order."""
+        self.stats["total_queries"] += 1
+        classification = self.classify_query(messages, system)
+        qtype = classification.query_type
+        self.stats["by_type"][qtype] = self.stats["by_type"].get(qtype, 0) + 1
+        ranked = [classification.specialist] + list(classification.fallbacks)
+        if mode == "fastest":
+            ranked = [JUDGE_MODELS[0]] + ranked
+        elif mode == "strongest":
+            ranked = [m for m in STRONGEST_MODELS if self._usable(m)][:1] + ranked
+        seen, models = set(), []
+        for m in ranked:
+            if m not in seen:
+                seen.add(m)
+                models.append(m)
+        self.stats["single_calls"] += 1
+        return qtype, classification.confidence, models
+
+    async def stream(self, messages: List[Dict], system: str = "",
+                     temperature: float = 0.7, max_tokens: int = 8192,
+                     mode: str = "smart", result=None):
+        """Stream an answer token by token from the chosen specialist.
+        Only for STREAMABLE_MODES. Failover, usage and learning are the brain's."""
+        from core.brain import CompletionRequest
+        qtype, _confidence, models = self.plan_stream(messages, system, mode)
+        req = CompletionRequest(messages=self._clean_messages(messages), model=models[0],
+                                system=system, temperature=temperature, max_tokens=max_tokens)
+        req._query_type = qtype
+        async for chunk in self.brain.complete_stream(req, result=result, preferred=models[1:]):
+            yield chunk
+        if result is not None and result.model:
+            self.stats["by_model"][result.model] = self.stats["by_model"].get(result.model, 0) + 1
+
+    async def _complete(self, messages: List[Dict], system: str = "",
+                        temperature: float = 0.7, max_tokens: int = 8192,
+                        mode: str = "smart", verify: bool = False, **kwargs) -> EnsembleResult:
         start = time.time()
         self.stats["total_queries"] += 1
         classification = self.classify_query(messages, system)
         qtype = classification.query_type
         self.stats["by_type"][qtype] = self.stats["by_type"].get(qtype, 0) + 1
 
-        self._current_query_type = qtype  # Track for learning engine
+        _current_query_type.set(qtype)  # per-request, safe under concurrency
         logger.info(f"[Ensemble] '{qtype}' (conf={classification.confidence:.0%}) → {classification.specialist}")
 
         if mode == "fastest":
@@ -339,10 +423,8 @@ class EnsembleEngine:
                 JUDGE_MODELS[0], messages, system, temperature, max_tokens,
                 qtype, classification.confidence, start)
         if mode == "strongest":
-            for m in ["ollama/qwen3:32b", "ollama/gemma3:27b", "ollama/deepseek-r1:32b",
-                       "ollama/qwen2.5-coder:32b", "ollama/glm-4.7-flash",
-                       "ollama/qwen3:14b", "ollama/phi4", "ollama/qwen3:8b"]:
-                if m in self.brain.models:
+            for m in STRONGEST_MODELS:
+                if self._usable(m):
                     return await self._single_model(
                         m, messages, system, temperature, max_tokens,
                         qtype, classification.confidence, start)
@@ -378,15 +460,8 @@ class EnsembleEngine:
                 if resp and resp.strip():
                     self.stats["by_model"][model_id] = self.stats["by_model"].get(model_id, 0) + 1
                     latency = (time.time()-start)*1000
-
-                    # v3.0: Record success in learning engine
-                    if hasattr(self.brain, 'learning') and self.brain.learning:
-                        quality = min(1.0, 0.5 + (0.3 if latency < 2000 else 0) +
-                                      (0.2 if len(resp) > 100 else 0))
-                        self.brain.learning.record_request(
-                            model_id=model_id, query_type=classification.query_type,
-                            latency_ms=latency, success=True, quality_score=quality,
-                        )
+                    # Learning is recorded once, in brain.complete(), against the model
+                    # that actually answered (which may be a fallback, not model_id).
 
                     return EnsembleResult(content=resp, model_used=model_id,
                                         query_type=classification.query_type,
@@ -395,12 +470,6 @@ class EnsembleEngine:
                                         models_consulted=models_tried)
             except Exception as e:
                 logger.warning(f"[Ensemble] {model_id} failed: {e}")
-                # v3.0: Record failure in learning engine
-                if hasattr(self.brain, 'learning') and self.brain.learning:
-                    self.brain.learning.record_request(
-                        model_id=model_id, query_type=classification.query_type,
-                        latency_ms=0, success=False,
-                    )
                 continue
         return EnsembleResult(
             content="All local models unavailable. Check Ollama is running.",
@@ -510,8 +579,8 @@ Return verified response directly."""}]
             pass
         return result
 
-    async def _call_model(self, model_id, messages, system, temperature, max_tokens) -> str:
-        from core.brain import CompletionRequest
+    @staticmethod
+    def _clean_messages(messages: List[Dict]) -> List[Dict]:
         # Sanitize messages for Ollama — convert 'developer' role to 'system'
         clean_msgs = []
         for msg in messages:
@@ -530,21 +599,31 @@ Return verified response directly."""}]
                 clean_msgs.append({"role": role, "content": content})
         if not clean_msgs:
             clean_msgs = [{"role": "user", "content": "hello"}]
+        return clean_msgs
+
+    async def _call_model(self, model_id, messages, system, temperature, max_tokens) -> str:
+        from core.brain import CompletionRequest
+        clean_msgs = self._clean_messages(messages)
         logger.info(f"[CALL] {model_id} with {len(clean_msgs)} msgs (cleaned from {len(messages)})")
         req = CompletionRequest(messages=clean_msgs, model=model_id, system=system,
                                temperature=temperature, max_tokens=max_tokens)
         # Pass query type to brain for learning engine tracking
-        req._query_type = getattr(self, '_current_query_type', 'general')
+        req._query_type = _current_query_type.get()
         resp = await self.brain.complete(req)
+        acc = _usage_acc.get()
+        if acc is not None:
+            for k in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                acc[k] += resp.usage.get(k, 0) or 0
+            acc["cost"] += resp.cost
         return resp.content
 
     def _get_judge_model(self, exclude=None) -> str:
         exclude = exclude or []
         for m in JUDGE_MODELS:
-            if m not in exclude and m in self.brain.models:
+            if m not in exclude and self._usable(m):
                 return m
         for m in self.brain.models.values():
-            if m.is_local and m.id not in exclude:
+            if m.is_local and m.id not in exclude and self._usable(m.id):
                 return m.id
         return JUDGE_MODELS[0]
 

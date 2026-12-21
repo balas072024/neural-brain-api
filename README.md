@@ -36,7 +36,7 @@ pip install -r requirements.txt
 cp .env.example .env
 
 # Run
-python -m uvicorn api.main:app --host 0.0.0.0 --port 8200
+python -m uvicorn api.main:app --host 127.0.0.1 --port 8200
 ```
 
 That's it. Hit `http://localhost:8200/api/v1/chat/completions` with any OpenAI-compatible client.
@@ -251,6 +251,85 @@ WS   /ws                              # WebSocket chat
 ```
 
 ---
+
+## Security
+
+Neural Brain holds your provider keys and can pull models, so it is closed by default.
+
+| Setup | Who can call it |
+|---|---|
+| No keys set (default) | Only direct connections from the same machine. Requests that arrive through a tunnel or reverse proxy are refused. |
+| `NEURAL_BRAIN_API_KEYS` set | Anyone with a key: `Authorization: Bearer <key>` (works with the OpenAI SDK's `api_key`) or `x-api-key`. |
+| `NEURAL_BRAIN_ADMIN_KEY` set | Required for anything that changes state. |
+
+Two roles:
+
+- **client**: read endpoints, chat completions, ensemble, embeddings, feedback.
+- **admin**: everything that changes state - providers, models, products, cache clear, learning save/reset, model pulls, distillation jobs.
+
+Any new non-GET endpoint is admin-only until it is added to `CLIENT_WRITE_PATHS` in `api/security.py`.
+
+Keyless local mode also refuses browser-borne requests: pages from other sites calling `localhost` (CSRF, cross-site WebSocket) and DNS-rebinding hostnames. curl, SDKs and local apps are unaffected. To let a browser app on another origin use it without keys, list that origin in `NEURAL_BRAIN_CORS_ORIGINS`.
+
+```bash
+# Serve your network
+python -c "import secrets; print(secrets.token_urlsafe(32))"   # make a key
+export NEURAL_BRAIN_API_KEYS=<client-key>
+export NEURAL_BRAIN_ADMIN_KEY=<admin-key>
+python -m uvicorn api.main:app --host 0.0.0.0 --port 8200
+```
+
+Other defaults: CORS allows localhost origins only (`NEURAL_BRAIN_CORS_ORIGINS` to change), prompt text is not logged (`NEURAL_BRAIN_LOG_PROMPTS=true` to enable at DEBUG), and `/health` is the only public route.
+
+## Caching
+
+Exact-match cache keyed on everything that can change the answer: messages, system, model, provider, product, routing strategy, tools, `response_format`, stop, temperature, `top_p`, `max_tokens`. Only `temperature=0` requests are cached; set `NEURAL_BRAIN_CACHE_SAMPLED=true` to also cache sampled requests. Cache hits report `cached: true` and zero cost.
+
+## Streaming
+
+`"stream": true` returns OpenAI-style `chat.completion.chunk` events: content deltas, a final chunk with `finish_reason`, then one chunk with `usage`, `cost_usd`, `ttft_ms` and `request_id`, then `[DONE]`.
+
+- Streams get the same routing, rate limits, usage tracking and learning as normal requests.
+- If a model fails before sending anything, the next candidate takes over. Once text has been sent, a failure is reported as an `error` event instead - switching models mid-answer would splice two answers together.
+- `ensemble/smart`, `ensemble/fastest` and `ensemble/strongest` stream token by token. `ensemble/consensus` and `ensemble/chain` need complete answers first, so they arrive as one chunk.
+- Streams are not cached. Tool calls stream as OpenAI-style `tool_calls` deltas. Gemini streams natively.
+
+## Tool calling
+
+Send tools the OpenAI way (`tools`, `tool_choice`, then `role: "tool"` results) and get `tool_calls` back in the OpenAI shape, whichever provider answers. Neural Brain translates for Anthropic and Ollama. Bare `{name, description, parameters}` and Anthropic-style `input_schema` definitions are accepted too.
+
+```python
+from openai import OpenAI
+client = OpenAI(base_url="http://localhost:8200/api/v1", api_key="your-key-or-anything-locally")
+resp = client.chat.completions.create(
+    model="ollama/qwen3:8b",
+    messages=[{"role": "user", "content": "Weather in Abu Dhabi?"}],
+    tools=[{"type": "function", "function": {
+        "name": "get_weather", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}}}}],
+)
+print(resp.choices[0].message.tool_calls)
+```
+
+Gemini models do not take tools through this gateway yet; a tool request skips them and goes to the next model. With an `ensemble/*` model and tools, the ensemble picks the specialist and that one model handles the whole tool conversation.
+
+## Keeping the model list current
+
+The built-in catalog is a snapshot and goes stale. Two ways to correct it without touching code:
+
+- **Sync from the provider** (admin): `POST /api/providers/{provider}/sync` asks the provider what it serves now, adds models the catalog lacks, and lists catalog entries the provider no longer offers. Add `?disable_missing=true` to switch those off. Set `NEURAL_BRAIN_SYNC_MODELS=true` to run this for every configured provider at startup.
+- **Local override file**: copy `models.example.json` to `models.json` to add models, correct prices or disable entries.
+
+Synced models have a price only when the provider publishes one (OpenRouter does). The rest are marked `price_known: false`, so `cheapest` routing and cost caps never mistake "unknown" for "free".
+
+## How the router learns
+
+Routing weight per model and query type = success rate (30%) + quality (30%) + latency (20%) + user feedback (20%). Quality comes only from evidence:
+
+1. **Structural checks** catch failures: empty output, runaway repetition, invalid JSON when JSON was requested, Python that does not parse, truncated answers. Passing these earns nothing - it is not proof of a good answer.
+2. **Feedback**: every completion returns a `request_id`; post it to `/api/v1/learning/feedback` with `positive: true|false`.
+3. **Optional judge**: set `NEURAL_BRAIN_JUDGE_MODEL` and `NEURAL_BRAIN_JUDGE_SAMPLE_RATE` to have a model grade a sample of answers in the background. Use a local judge to keep prompts on your machine.
+
+Speed is scored once, under latency. It is not counted as quality.
 
 ## Configuration
 
