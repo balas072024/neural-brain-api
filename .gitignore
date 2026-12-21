@@ -35,3 +35,8 @@ data/
 
 # Setup script (not needed in repo)
 setup.bat
+
+# Test artefacts
+.coverage
+.pytest_cache/
+htmlcov/
