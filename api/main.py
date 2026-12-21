@@ -32,7 +32,7 @@ if os.path.exists(env_path):
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import sys
@@ -42,6 +42,7 @@ from core.brain import (
     ProviderType, ModelCapability, RoutingStrategy, brain
 )
 from core.ensemble import EnsembleEngine
+from api import security
 
 logger = logging.getLogger("neural-brain.api")
 
@@ -99,6 +100,7 @@ async def lifespan(app: FastAPI):
     v4 = status.get("v4_engines", {})
     logger.info(f"v4.0 engines: learning={v4.get('self_learning')}, quant={v4.get('quantization')}, distill={v4.get('distillation')}")
     logger.info(f"Performance target: <2s quality responses")
+    logger.info(f"Access control: {security.auth_mode()}")
     yield
     # Cleanup: save learning data and close connections
     await brain.close()
@@ -113,10 +115,23 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-app.add_middleware(
-    CORSMiddleware, allow_origins=["*"], allow_credentials=True,
-    allow_methods=["*"], allow_headers=["*"],
-)
+@app.middleware("http")
+async def require_api_key(request: Request, call_next):
+    """Default-deny access control. Rules live in api/security.py."""
+    role = security.required_role(request.method, request.url.path)
+    if role is not None:
+        try:
+            security.authorize(request, role)
+        except security.AuthError as e:
+            return JSONResponse(
+                {"error": {"message": e.detail, "type": "authentication_error"}},
+                status_code=e.status_code, headers={"WWW-Authenticate": "Bearer"},
+            )
+    return await call_next(request)
+
+
+# Added after the auth middleware so it wraps it: 401s still carry CORS headers.
+app.add_middleware(CORSMiddleware, **security.cors_settings())
 
 
 # ═══ Request/Response Models ═══
@@ -205,6 +220,7 @@ async def health():
 async def status():
     base = brain.get_status()
     base["ensemble"] = ensemble.get_stats()
+    base["auth"] = security.auth_mode()
     return base
 
 @app.get("/api/usage")
@@ -220,6 +236,8 @@ async def product_usage(product: str):
 #  Core: Chat Completion (OpenAI-compatible) + Ensemble Support
 # ═══════════════════════════════════════════════════════════════
 
+LOG_PROMPTS = os.getenv("NEURAL_BRAIN_LOG_PROMPTS", "false").strip().lower() in ("1", "true", "yes", "on")
+
 ENSEMBLE_MODEL_IDS = {
     "ensemble", "ensemble/smart", "ensemble/consensus", "ensemble/chain",
     "ensemble/fastest", "ensemble/strongest",
@@ -228,10 +246,11 @@ ENSEMBLE_MODEL_IDS = {
 
 @app.post("/api/v1/chat/completions")
 async def chat_completions(request: Request, body: ChatRequest):
-    # Log request for debugging OpenClaw integration
-    msg_preview = str(body.messages)[:300] if body.messages else 'EMPTY'
-    logger.warning(f"[INCOMING] model={body.model!r} msgs={len(body.messages)} stream={body.stream} temp={body.temperature} max_tokens={body.max_tokens} routing={body.routing_strategy}")
-    logger.warning(f"[INCOMING MSGS] {msg_preview}")
+    # Metadata only. Prompt text is private: it is logged only when
+    # NEURAL_BRAIN_LOG_PROMPTS=true, and then at DEBUG level.
+    logger.info(f"[INCOMING] model={body.model!r} msgs={len(body.messages)} stream={body.stream} temp={body.temperature} max_tokens={body.max_tokens} routing={body.routing_strategy}")
+    if LOG_PROMPTS:
+        logger.debug(f"[INCOMING MSGS] {str(body.messages)[:300]}")
     model_lower = (body.model or "").lower().strip()
 
     if model_lower in ENSEMBLE_MODEL_IDS or model_lower.startswith("ensemble"):
@@ -324,6 +343,8 @@ async def chat_completions(request: Request, body: ChatRequest):
                         "finish_reason": resp.finish_reason}],
             "usage": resp.usage, "cost_usd": resp.cost,
             "latency_ms": round(resp.latency_ms, 1), "cached": resp.cached,
+            # Send this back to /api/v1/learning/feedback to rate the answer.
+            "request_id": resp.request_id,
         }
     except Exception as e:
         raise HTTPException(500, f"Completion failed: {str(e)}")
@@ -504,9 +525,7 @@ async def cache_stats():
 
 @app.post("/api/cache/clear")
 async def clear_cache():
-    brain.cache.cache.clear()
-    brain.cache.hits = 0
-    brain.cache.misses = 0
+    brain.cache.clear()
     return {"cleared": True}
 
 
@@ -538,7 +557,7 @@ async def learning_rankings(query_type: str):
     return {"query_type": query_type, "rankings": [{"model": m, "score": round(s, 3)} for m, s in ranked]}
 
 class FeedbackRequest(BaseModel):
-    model_id: str
+    model_id: str = ""          # optional when request_id is given
     query_type: str = "general"
     positive: bool
     request_id: str = ""
@@ -549,11 +568,19 @@ async def submit_feedback(body: FeedbackRequest):
     """Submit user feedback to improve model routing."""
     if not brain.learning:
         return {"error": "Self-learning engine not available"}
+    model_id, query_type = body.model_id, body.query_type
+    known = brain.lookup_request(body.request_id) if body.request_id else None
+    if known:
+        # The gateway knows which model answered; trust that over the client's guess.
+        model_id, query_type = known
+    if not model_id:
+        raise HTTPException(400, "Send a request_id from a recent completion, or a model_id.")
     brain.learning.record_feedback(
-        model_id=body.model_id, query_type=body.query_type,
+        model_id=model_id, query_type=query_type,
         positive=body.positive, request_id=body.request_id, details=body.details,
     )
-    return {"recorded": True, "model": body.model_id, "positive": body.positive}
+    return {"recorded": True, "model": model_id, "query_type": query_type,
+            "positive": body.positive}
 
 @app.post("/api/v1/learning/save")
 async def save_learning():
@@ -726,6 +753,13 @@ async def distillation_datasets():
 
 @app.websocket("/ws")
 async def websocket_chat(ws: WebSocket):
+    # HTTP middleware does not see WebSockets. Browsers cannot set headers on
+    # the handshake, so ?api_key= is accepted here (and only here).
+    try:
+        security.authorize(ws, "client", allow_query=True)
+    except security.AuthError:
+        await ws.close(code=1008)
+        return
     await ws.accept()
     try:
         while True:
@@ -757,4 +791,7 @@ if os.path.exists(frontend_dir):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8200, log_level="info")
+    # Loopback by default. Set NEURAL_BRAIN_HOST=0.0.0.0 to serve the network,
+    # and set NEURAL_BRAIN_API_KEYS first - without keys only loopback is served.
+    uvicorn.run(app, host=os.getenv("NEURAL_BRAIN_HOST", "127.0.0.1"),
+                port=int(os.getenv("NEURAL_BRAIN_PORT", "8200")), log_level="info")

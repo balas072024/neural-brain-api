@@ -145,7 +145,9 @@ class DistillationEngine:
     def __init__(self, brain=None):
         self.brain = brain
         self.data_dir = os.path.join(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "distillation"
+            os.getenv("NEURAL_BRAIN_DATA_DIR") or os.path.join(
+                os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data"),
+            "distillation",
         )
         os.makedirs(self.data_dir, exist_ok=True)
 
@@ -451,7 +453,9 @@ PARAMETER num_ctx 8192
     def _save_dataset(self, domain: str):
         """Save a domain dataset to disk."""
         try:
-            filepath = os.path.join(self.data_dir, f"dataset_{domain}.jsonl")
+            # domain comes from an API request: keep it to a plain file name
+            safe_domain = "".join(c if c.isalnum() or c in "-_" else "_" for c in domain)[:64]
+            filepath = os.path.join(self.data_dir, f"dataset_{safe_domain}.jsonl")
             samples = self.datasets.get(domain, [])
             with open(filepath, "w") as f:
                 for sample in samples:

@@ -28,8 +28,11 @@ CLOUD PROVIDERS (optional, for users with API keys):
   HuggingFace, Mistral, xAI, DeepSeek, LM Studio, vLLM, Custom
 """
 import os
+import copy
 import json
 import time
+import uuid
+import random
 import asyncio
 import hashlib
 import logging
@@ -37,7 +40,9 @@ from enum import Enum
 from datetime import datetime, timedelta
 from dataclasses import dataclass, field, asdict
 from typing import Dict, List, Optional, Any, AsyncGenerator, Union
-from collections import defaultdict
+from collections import defaultdict, OrderedDict
+
+from core import quality as quality_signals
 
 logger = logging.getLogger("neural-brain")
 
@@ -955,54 +960,96 @@ LOCAL_QUALITY_RANKING = [
 # Prompt Cache
 # ═══════════════════════════════════════════════════════
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    return os.getenv(name, str(default)).strip().lower() in ("1", "true", "yes", "on")
+
+
 class PromptCache:
-    def __init__(self, max_size: int = 2000, ttl_seconds: int = 7200):
-        self.cache: Dict[str, tuple] = {}
-        self.max_size = max_size
-        self.ttl = ttl_seconds
+    """Exact-match response cache.
+
+    The key covers every field that can change the answer or which model
+    produces it. Sampled requests (temperature > 0) are not cached unless
+    NEURAL_BRAIN_CACHE_SAMPLED=true: replaying one sample for two hours makes
+    a non-deterministic request silently deterministic.
+
+    Env: NEURAL_BRAIN_CACHE_TTL (seconds, default 7200),
+         NEURAL_BRAIN_CACHE_MAX (entries, default 2000),
+         NEURAL_BRAIN_CACHE_SAMPLED (default false).
+    """
+
+    def __init__(self, max_size: Optional[int] = None, ttl_seconds: Optional[int] = None,
+                 cache_sampled: Optional[bool] = None):
+        self.cache: "OrderedDict[str, tuple]" = OrderedDict()
+        self.max_size = max_size if max_size is not None else int(os.getenv("NEURAL_BRAIN_CACHE_MAX", "2000"))
+        self.ttl = ttl_seconds if ttl_seconds is not None else int(os.getenv("NEURAL_BRAIN_CACHE_TTL", "7200"))
+        self.cache_sampled = (cache_sampled if cache_sampled is not None
+                              else _env_flag("NEURAL_BRAIN_CACHE_SAMPLED"))
         self.hits = 0
         self.misses = 0
+        self.bypassed = 0
+
+    def _cacheable(self, req: CompletionRequest) -> bool:
+        if req.stream or self.max_size <= 0 or self.ttl <= 0:
+            return False
+        return req.temperature == 0 or self.cache_sampled
 
     def _hash(self, req: CompletionRequest) -> str:
+        strategy = req.routing_strategy
         key = json.dumps({
-            "messages": req.messages, "model": req.model, "system": req.system,
-            "temperature": req.temperature, "max_tokens": req.max_tokens,
-        }, sort_keys=True)
-        return hashlib.sha256(key.encode()).hexdigest()[:16]
+            "messages": req.messages, "model": req.model, "provider": req.provider,
+            "system": req.system, "temperature": req.temperature,
+            "max_tokens": req.max_tokens, "top_p": req.top_p, "stop": req.stop,
+            "tools": req.tools, "tool_choice": req.tool_choice,
+            "response_format": req.response_format, "product": req.product,
+            "routing_strategy": getattr(strategy, "value", strategy),
+            "required_capabilities": sorted(getattr(c, "value", str(c))
+                                            for c in req.required_capabilities),
+            "max_cost_per_request": req.max_cost_per_request,
+        }, sort_keys=True, default=str)
+        return hashlib.sha256(key.encode()).hexdigest()
 
     def get(self, req: CompletionRequest) -> Optional[CompletionResponse]:
+        if not self._cacheable(req):
+            self.bypassed += 1
+            return None
         h = self._hash(req)
-        if h in self.cache:
-            resp, ts = self.cache[h]
+        entry = self.cache.get(h)
+        if entry is not None:
+            resp, ts = entry
             if time.time() - ts < self.ttl:
                 self.hits += 1
-                resp_copy = CompletionResponse(**{k: v for k, v in asdict(resp).items()})
+                self.cache.move_to_end(h)
+                resp_copy = copy.deepcopy(resp)
                 resp_copy.cached = True
+                resp_copy.cost = 0.0        # a cache hit costs nothing; do not bill it twice
+                resp_copy.latency_ms = 0.0
                 return resp_copy
-            else:
-                del self.cache[h]
+            del self.cache[h]
         self.misses += 1
         return None
 
     def set(self, req: CompletionRequest, resp: CompletionResponse):
-        if req.stream:
+        if not self._cacheable(req):
             return
-        # Cache even non-zero temperature for repeat queries (TTL handles freshness)
+        if not (resp.content or "").strip() and not resp.tool_calls:
+            return  # never replay an empty answer
         h = self._hash(req)
-        if len(self.cache) >= self.max_size:
-            oldest = min(self.cache.items(), key=lambda x: x[1][1])
-            del self.cache[oldest[0]]
-        self.cache[h] = (resp, time.time())
+        self.cache[h] = (copy.deepcopy(resp), time.time())
+        self.cache.move_to_end(h)
+        while len(self.cache) > self.max_size:
+            self.cache.popitem(last=False)
+
+    def clear(self):
+        self.cache.clear()
+        self.hits = self.misses = self.bypassed = 0
 
     def stats(self) -> Dict:
         total = self.hits + self.misses
         return {"size": len(self.cache), "hits": self.hits, "misses": self.misses,
+                "bypassed": self.bypassed, "ttl_seconds": self.ttl,
+                "caches_sampled_requests": self.cache_sampled,
                 "hit_rate": f"{self.hits/total*100:.1f}%" if total > 0 else "0%"}
 
-
-# ═══════════════════════════════════════════════════════
-# Usage Tracker
-# ═══════════════════════════════════════════════════════
 
 class UsageTracker:
     def __init__(self):
@@ -1228,12 +1275,18 @@ class NeuralBrain:
         self._rate_counters: Dict[str, List[float]] = defaultdict(list)
         self._sessions: Dict[str, Any] = {}  # Connection pool: provider → aiohttp.ClientSession
         self._installed_ollama_models: set = set()  # Track what's actually installed
+        # request_id -> (model_id, query_type), so feedback can name a request instead of a model
+        self._recent_requests: "OrderedDict[str, tuple]" = OrderedDict()
+        self._judge_tasks: set = set()
 
         # v4.0: Self-learning, quantization, distillation
         self.learning = None      # Initialized lazily
         self.quantization = None  # Initialized lazily
         self.distillation = None  # Initialized lazily
         self._init_v4_engines()
+        # The router was built before the learning engine existed; without this
+        # line learned rankings were recorded but never used for routing.
+        self.router.learning = self.learning
         self._auto_configure()
 
     def _init_v4_engines(self):
@@ -1370,65 +1423,123 @@ class NeuralBrain:
             self.usage.record(req, cached)
             return cached
 
-        if req.model and req.model in self.models:
-            model = self.models[req.model]
-            if model.enabled:
-                try:
-                    resp = await self._call_provider(model, req)
-                    self.cache.set(req, resp)
-                    self.usage.record(req, resp)
-                    return resp
-                except Exception as e:
-                    logger.warning(f"Model {req.model} failed: {e}")
-                    self.usage.record_error(req, model.provider.value, model.id, str(e))
+        query_type = getattr(req, '_query_type', '') or 'general'
 
-        candidates = self.router.select_model(req, query_type=getattr(req, '_query_type', ''))
+        # One path for every request: the explicitly requested model goes first,
+        # then the router's picks. Rate limits, usage and learning apply to all.
+        explicit = self.models.get(req.model) if req.model else None
+        candidates: List[ModelConfig] = []
+        if explicit is not None and explicit.enabled:
+            candidates.append(explicit)
+        for m in self.router.select_model(req, query_type=getattr(req, '_query_type', ''))[:7]:
+            if m is not explicit:
+                candidates.append(m)
+
         last_error = None
-        for model in candidates[:7]:  # Try up to 7 models
+        for model in candidates:
             provider = self.providers.get(model.provider)
-            if not provider or not provider.enabled:
+            if model is not explicit and (not provider or not provider.enabled):
                 continue
-            if not self._check_rate_limit(model.provider.value, provider.rate_limit_rpm):
+            if provider and not self._check_rate_limit(model.provider.value, provider.rate_limit_rpm):
+                last_error = RuntimeError(f"rate limit reached for {model.provider.value}")
                 continue
             try:
                 resp = await self._call_provider(model, req)
-                self.cache.set(req, resp)
-                self.usage.record(req, resp)
-                model.total_requests += 1
-                model.total_tokens += resp.usage.get("total_tokens", 0)
-                model.total_cost += resp.cost
-                model.avg_latency_ms = (model.avg_latency_ms * 0.9 + resp.latency_ms * 0.1) if model.avg_latency_ms > 0 else resp.latency_ms
-
-                # v4.0: Record success in learning engine
-                if self.learning:
-                    query_type = getattr(req, '_query_type', 'general')
-                    # Auto-quality: fast + non-empty = good
-                    quality = min(1.0, 0.5 + (0.3 if resp.latency_ms < 2000 else 0) +
-                                  (0.2 if len(resp.content) > 100 else 0))
-                    self.learning.record_request(
-                        model_id=model.id, query_type=query_type,
-                        latency_ms=resp.latency_ms, success=True,
-                        tokens=resp.usage.get("total_tokens", 0),
-                        quality_score=quality,
-                    )
-
-                return resp
             except Exception as e:
                 last_error = e
                 logger.warning(f"Provider {model.provider.value}/{model.id} failed: {e}")
                 self.usage.record_error(req, model.provider.value, model.id, str(e))
                 model.success_rate = max(0, model.success_rate - 5)
-
-                # v4.0: Record failure in learning engine
                 if self.learning:
-                    query_type = getattr(req, '_query_type', 'general')
                     self.learning.record_request(
                         model_id=model.id, query_type=query_type,
                         latency_ms=0, success=False,
                     )
-
                 continue
+
+            self.cache.set(req, resp)
+            self.usage.record(req, resp)
+            model.total_requests += 1
+            model.total_tokens += resp.usage.get("total_tokens", 0)
+            model.total_cost += resp.cost
+            model.success_rate = min(100.0, model.success_rate + 1)
+            model.avg_latency_ms = (model.avg_latency_ms * 0.9 + resp.latency_ms * 0.1) if model.avg_latency_ms > 0 else resp.latency_ms
+
+            self._remember_request(resp.request_id, model.id, query_type)
+            if self.learning:
+                # Quality comes from evidence only (see core/quality.py). None means
+                # "no signal": latency is scored separately and is not quality.
+                score = quality_signals.assess_response(
+                    resp.content, finish_reason=resp.finish_reason, query_type=query_type,
+                    tool_calls=resp.tool_calls,
+                    wants_json=quality_signals.wants_json(req.response_format),
+                )
+                self.learning.record_request(
+                    model_id=model.id, query_type=query_type,
+                    latency_ms=resp.latency_ms, success=True,
+                    tokens=resp.usage.get("total_tokens", 0),
+                    quality_score=-1 if score is None else score,
+                )
+                if score is None:
+                    self._maybe_judge(req, resp, model, query_type)
+            return resp
         raise RuntimeError(f"All providers failed. Last error: {last_error}")
+
+    def _remember_request(self, request_id: str, model_id: str, query_type: str):
+        if not request_id:
+            return
+        self._recent_requests[request_id] = (model_id, query_type)
+        while len(self._recent_requests) > 5000:
+            self._recent_requests.popitem(last=False)
+
+    def lookup_request(self, request_id: str) -> Optional[tuple]:
+        """(model_id, query_type) for a recent request id, or None."""
+        return self._recent_requests.get(request_id)
+
+    # ─── Optional sampled LLM judge (off by default) ───
+
+    def _maybe_judge(self, req: CompletionRequest, resp: CompletionResponse,
+                     model: ModelConfig, query_type: str):
+        """Grade a sample of answers with a judge model, in the background.
+
+        NEURAL_BRAIN_JUDGE_MODEL: a model id from the catalog (unset = off).
+        NEURAL_BRAIN_JUDGE_SAMPLE_RATE: 0..1 share of answers to grade (default 0).
+        Pick a local judge to keep prompts on this machine.
+        """
+        judge_id = os.getenv("NEURAL_BRAIN_JUDGE_MODEL", "").strip()
+        if not judge_id or judge_id == model.id or judge_id not in self.models:
+            return
+        try:
+            rate = float(os.getenv("NEURAL_BRAIN_JUDGE_SAMPLE_RATE", "0"))
+        except ValueError:
+            return
+        if rate <= 0 or random.random() >= rate:
+            return
+        question = quality_signals.last_user_text(req.messages)
+        if not question or not (resp.content or "").strip():
+            return
+        task = asyncio.create_task(
+            self._judge(judge_id, question, resp.content, model.id, query_type))
+        self._judge_tasks.add(task)
+        task.add_done_callback(self._judge_tasks.discard)
+
+    async def _judge(self, judge_id: str, question: str, answer: str,
+                     model_id: str, query_type: str) -> Optional[float]:
+        try:
+            judge_req = CompletionRequest(
+                messages=[{"role": "user",
+                           "content": quality_signals.build_judge_prompt(question, answer)}],
+                model=judge_id, temperature=0, max_tokens=8,
+            )
+            # Direct provider call: no fallback, no cache, no learning, no recursion.
+            verdict = await self._call_provider(self.models[judge_id], judge_req)
+            score = quality_signals.parse_judge_score(verdict.content)
+            if score is not None and self.learning:
+                self.learning.record_quality(model_id, query_type, score, source="judge")
+            return score
+        except Exception as e:
+            logger.debug(f"Judge {judge_id} failed: {e}")
+            return None
 
     async def complete_stream(self, req: CompletionRequest) -> AsyncGenerator[str, None]:
         req.stream = True
@@ -1497,7 +1608,7 @@ class NeuralBrain:
 
     async def _call_provider(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
         start = time.time()
-        request_id = req.request_id or hashlib.md5(f"{time.time()}".encode()).hexdigest()[:12]
+        request_id = req.request_id or uuid.uuid4().hex[:16]
         if model.provider == ProviderType.ANTHROPIC:
             resp = await self._call_anthropic(model, req)
         elif model.provider == ProviderType.GOOGLE:
@@ -1568,7 +1679,7 @@ class NeuralBrain:
     async def _call_local(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
         import aiohttp
         if model.provider == ProviderType.OLLAMA:
-            endpoint = model.endpoint or "http://localhost:11434"
+            endpoint = self._ollama_endpoint(model)
             model_name = model.id.replace("ollama/", "")
             messages = []
             if req.system: messages.append({"role": "system", "content": req.system})
@@ -1582,12 +1693,15 @@ class NeuralBrain:
             resp = await session.post(f"{endpoint}/api/chat", json=body,
                                      timeout=aiohttp.ClientTimeout(total=120))
             data = await resp.json()
+            if resp.status != 200 or "error" in data:
+                raise RuntimeError(f"Ollama error {resp.status}: {data.get('error', data)}")
             return CompletionResponse(
                 id="", content=data.get("message", {}).get("content", ""),
                 model=model.id, provider="ollama",
                 usage={"prompt_tokens": data.get("prompt_eval_count", 0),
                        "completion_tokens": data.get("eval_count", 0),
                        "total_tokens": data.get("prompt_eval_count", 0) + data.get("eval_count", 0)},
+                finish_reason=data.get("done_reason", "stop") or "stop",
             )
         else:
             return await self._call_openai_compatible(model, req)
@@ -1647,7 +1761,7 @@ class NeuralBrain:
 
         elif model.provider == ProviderType.OLLAMA:
             # Native Ollama streaming — faster than OpenAI-compatible format
-            endpoint = model.endpoint or "http://localhost:11434"
+            endpoint = self._ollama_endpoint(model)
             model_name = model.id.replace("ollama/", "")
             messages = []
             if req.system: messages.append({"role": "system", "content": req.system})
@@ -1696,6 +1810,16 @@ class NeuralBrain:
                             if delta: yield delta
                         except (json.JSONDecodeError, KeyError, IndexError):
                             pass
+
+    @staticmethod
+    def _ollama_endpoint(model: ModelConfig) -> str:
+        """OLLAMA_URL applies to catalog models too. They carry the default
+        localhost endpoint, which used to override the setting (and broke the
+        Docker Compose setup, where Ollama is another container)."""
+        default = "http://localhost:11434"
+        if model.endpoint and model.endpoint != default:
+            return model.endpoint
+        return os.getenv("OLLAMA_URL", default)
 
     def _calculate_cost(self, model: ModelConfig, usage: Dict) -> float:
         input_tokens = usage.get("prompt_tokens", 0)

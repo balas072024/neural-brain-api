@@ -1,0 +1,157 @@
+"""Access control: who may call what."""
+import pytest
+from starlette.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from api import security
+from api.main import app
+
+REMOTE = ("203.0.113.7", 50000)
+LOCAL = ("127.0.0.1", 50000)
+
+
+def client(peer):
+    return TestClient(app, client=peer)
+
+
+def bearer(key):
+    return {"Authorization": f"Bearer {key}"}
+
+
+# ── no keys configured: loopback only ──
+
+def test_health_is_public():
+    assert client(REMOTE).get("/health").status_code == 200
+
+
+def test_remote_caller_is_refused_without_keys():
+    r = client(REMOTE).get("/api/status")
+    assert r.status_code == 401
+    assert r.headers["www-authenticate"] == "Bearer"
+
+
+def test_remote_caller_cannot_change_providers_without_keys():
+    r = client(REMOTE).post("/api/providers", json={
+        "provider": "openai", "api_key": "stolen", "base_url": "http://evil.example"})
+    assert r.status_code == 401
+
+
+@pytest.mark.parametrize("path", [
+    "/api/cache/clear", "/api/v1/learning/reset", "/api/v1/learning/save",
+])
+def test_remote_caller_cannot_run_admin_actions(path):
+    assert client(REMOTE).post(path).status_code == 401
+
+
+def test_loopback_works_with_zero_config():
+    c = client(LOCAL)
+    assert c.get("/api/status").status_code == 200
+    assert c.post("/api/cache/clear").status_code == 200
+
+
+@pytest.mark.parametrize("header", ["cf-connecting-ip", "x-forwarded-for", "forwarded", "x-real-ip"])
+def test_tunnelled_request_is_not_treated_as_local(header):
+    """cloudflared / nginx connect from 127.0.0.1 but the caller is remote."""
+    c = client(LOCAL)
+    assert c.get("/api/status", headers={header: "198.51.100.9"}).status_code == 401
+    assert c.post("/api/cache/clear", headers={header: "198.51.100.9"}).status_code == 401
+
+
+# ── keys configured ──
+
+@pytest.fixture
+def keys(monkeypatch):
+    monkeypatch.setenv("NEURAL_BRAIN_API_KEYS", "client-one, client-two")
+    monkeypatch.setenv("NEURAL_BRAIN_ADMIN_KEY", "the-admin-key")
+
+
+def test_client_key_reads_but_cannot_administer(keys):
+    c = client(REMOTE)
+    assert c.get("/api/status", headers=bearer("client-two")).status_code == 200
+    assert c.post("/api/cache/clear", headers=bearer("client-one")).status_code == 403
+
+
+def test_admin_key_can_administer(keys):
+    c = client(REMOTE)
+    assert c.post("/api/cache/clear", headers=bearer("the-admin-key")).status_code == 200
+    assert c.get("/api/status", headers=bearer("the-admin-key")).status_code == 200
+
+
+def test_x_api_key_header_is_accepted(keys):
+    assert client(REMOTE).get("/api/status", headers={"x-api-key": "client-one"}).status_code == 200
+
+
+def test_wrong_or_missing_key_is_refused(keys):
+    c = client(REMOTE)
+    assert c.get("/api/status", headers=bearer("nope")).status_code == 401
+    assert c.get("/api/status").status_code == 401
+    assert c.get("/api/status", headers=bearer("")).status_code == 401
+
+
+def test_loopback_needs_a_key_once_keys_are_configured(keys):
+    c = client(LOCAL)
+    assert c.get("/api/status").status_code == 401
+    assert c.post("/api/cache/clear").status_code == 401
+
+
+def test_key_in_query_string_is_ignored_for_http(keys):
+    assert client(REMOTE).get("/api/status?api_key=client-one").status_code == 401
+
+
+def test_admin_stays_local_when_only_client_keys_exist(monkeypatch):
+    monkeypatch.setenv("NEURAL_BRAIN_API_KEYS", "client-one")
+    assert client(LOCAL).post("/api/cache/clear").status_code == 200
+    assert client(REMOTE).post("/api/cache/clear", headers=bearer("client-one")).status_code == 403
+    assert client(REMOTE).post("/api/cache/clear").status_code == 401
+
+
+# ── default-deny shape ──
+
+def test_every_mutating_route_is_admin_unless_allowlisted():
+    for route in app.routes:
+        methods = getattr(route, "methods", None) or set()
+        for method in methods - {"GET", "HEAD", "OPTIONS"}:
+            role = security.required_role(method, route.path)
+            if route.path in security.CLIENT_WRITE_PATHS:
+                assert role == "client", route.path
+            else:
+                assert role == "admin", f"{method} {route.path} is not admin-only"
+
+
+def test_only_health_is_public():
+    public = [r.path for r in app.routes
+              if "GET" in (getattr(r, "methods", None) or set())
+              and security.required_role("GET", r.path) is None]
+    assert public == ["/health"]
+
+
+# ── CORS ──
+
+def test_cors_allows_localhost_and_not_other_sites():
+    c = client(REMOTE)
+    pre = {"Access-Control-Request-Method": "POST"}
+    ok = c.options("/api/v1/chat/completions", headers={**pre, "Origin": "http://localhost:3000"})
+    assert ok.headers.get("access-control-allow-origin") == "http://localhost:3000"
+    assert "access-control-allow-credentials" not in ok.headers
+    bad = c.options("/api/v1/chat/completions", headers={**pre, "Origin": "https://evil.example"})
+    assert "access-control-allow-origin" not in bad.headers
+
+
+# ── WebSocket ──
+
+def test_websocket_refuses_remote_caller_without_key():
+    with pytest.raises(WebSocketDisconnect):
+        with client(REMOTE).websocket_connect("/ws"):
+            pass
+
+
+def test_websocket_accepts_key_in_query(keys):
+    with client(REMOTE).websocket_connect("/ws?api_key=client-one") as ws:
+        ws.send_text('{"type": "ping"}')
+        assert ws.receive_json() == {"type": "pong"}
+
+
+def test_websocket_accepts_loopback_with_zero_config():
+    with client(LOCAL).websocket_connect("/ws") as ws:
+        ws.send_text('{"type": "ping"}')
+        assert ws.receive_json() == {"type": "pong"}

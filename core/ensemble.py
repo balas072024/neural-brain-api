@@ -10,6 +10,7 @@ v3.0: Self-learning integration — specialist rankings adapt based on
 observed latency, quality, and user feedback.
 """
 
+import contextvars
 import asyncio
 import time
 import re
@@ -23,6 +24,12 @@ logger = logging.getLogger("neural-brain.ensemble")
 # ═══════════════════════════════════════════════
 #  QUERY CLASSIFICATION
 # ═══════════════════════════════════════════════
+
+# Query type of the request being served. A ContextVar, not an instance
+# attribute: concurrent requests must not overwrite each other's type.
+_current_query_type: contextvars.ContextVar = contextvars.ContextVar(
+    "neural_brain_query_type", default="general")
+
 
 class QueryType:
     CODE = "code"
@@ -331,7 +338,7 @@ class EnsembleEngine:
         qtype = classification.query_type
         self.stats["by_type"][qtype] = self.stats["by_type"].get(qtype, 0) + 1
 
-        self._current_query_type = qtype  # Track for learning engine
+        _current_query_type.set(qtype)  # per-request, safe under concurrency
         logger.info(f"[Ensemble] '{qtype}' (conf={classification.confidence:.0%}) → {classification.specialist}")
 
         if mode == "fastest":
@@ -378,15 +385,8 @@ class EnsembleEngine:
                 if resp and resp.strip():
                     self.stats["by_model"][model_id] = self.stats["by_model"].get(model_id, 0) + 1
                     latency = (time.time()-start)*1000
-
-                    # v3.0: Record success in learning engine
-                    if hasattr(self.brain, 'learning') and self.brain.learning:
-                        quality = min(1.0, 0.5 + (0.3 if latency < 2000 else 0) +
-                                      (0.2 if len(resp) > 100 else 0))
-                        self.brain.learning.record_request(
-                            model_id=model_id, query_type=classification.query_type,
-                            latency_ms=latency, success=True, quality_score=quality,
-                        )
+                    # Learning is recorded once, in brain.complete(), against the model
+                    # that actually answered (which may be a fallback, not model_id).
 
                     return EnsembleResult(content=resp, model_used=model_id,
                                         query_type=classification.query_type,
@@ -395,12 +395,6 @@ class EnsembleEngine:
                                         models_consulted=models_tried)
             except Exception as e:
                 logger.warning(f"[Ensemble] {model_id} failed: {e}")
-                # v3.0: Record failure in learning engine
-                if hasattr(self.brain, 'learning') and self.brain.learning:
-                    self.brain.learning.record_request(
-                        model_id=model_id, query_type=classification.query_type,
-                        latency_ms=0, success=False,
-                    )
                 continue
         return EnsembleResult(
             content="All local models unavailable. Check Ollama is running.",
@@ -534,7 +528,7 @@ Return verified response directly."""}]
         req = CompletionRequest(messages=clean_msgs, model=model_id, system=system,
                                temperature=temperature, max_tokens=max_tokens)
         # Pass query type to brain for learning engine tracking
-        req._query_type = getattr(self, '_current_query_type', 'general')
+        req._query_type = _current_query_type.get()
         resp = await self.brain.complete(req)
         return resp.content
 
