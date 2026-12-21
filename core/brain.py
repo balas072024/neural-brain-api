@@ -46,6 +46,7 @@ from collections import defaultdict, OrderedDict
 from core import quality as quality_signals
 from core import tools as tool_format
 from core import discovery
+from core.audio import AudioRouter
 
 logger = logging.getLogger("neural-brain")
 
@@ -85,9 +86,11 @@ class NeuralBrain:
         self._sessions: Dict[str, Any] = {}  # Connection pool: provider → aiohttp.ClientSession
         self._installed_ollama_models: set = set()  # Track what's actually installed
         self._ollama_checked_at: float = 0.0        # last time Ollama was asked
+        self._lm_studio_up: Optional[bool] = None   # None = not checked yet
         # request_id -> (model_id, query_type), so feedback can name a request instead of a model
         self._recent_requests: "OrderedDict[str, tuple]" = OrderedDict()
         self._judge_tasks: set = set()
+        self.audio = AudioRouter(self)   # speech-to-text and text-to-speech
         # model id -> request parameters that model has rejected (learned at runtime)
         self._param_quirks: Dict[str, set] = defaultdict(set)
 
@@ -238,6 +241,8 @@ class NeuralBrain:
         model = self.models.get(model_id)
         if model is None or not model.enabled:
             return False
+        if model.provider == ProviderType.LM_STUDIO and self._lm_studio_up is False:
+            return False   # checked, and nothing is listening there
         if model.provider != ProviderType.OLLAMA or not self._installed_ollama_models:
             return True
         default = "http://localhost:11434"
@@ -251,10 +256,28 @@ class NeuralBrain:
         """Models get pulled and removed while the gateway runs."""
         if ProviderType.OLLAMA not in self.providers:
             return
+        if self._lm_studio_up is None:
+            await self._probe_lm_studio()
         if time.time() - self._ollama_checked_at < max_age:
             return
         self._ollama_checked_at = time.time()   # also throttles retries while Ollama is down
         await self.discover_ollama_models()
+        await self._probe_lm_studio()
+
+    async def _probe_lm_studio(self):
+        """LM Studio is configured by default; find out whether it is running."""
+        import aiohttp
+        cfg = self.providers.get(ProviderType.LM_STUDIO)
+        if not cfg or not cfg.base_url:
+            return
+        try:
+            session = await self._get_session("lm_studio")
+            resp = await session.get(f"{cfg.base_url.rstrip('/')}/models",
+                                     timeout=aiohttp.ClientTimeout(total=2))
+            self._lm_studio_up = resp.status == 200
+            resp.release()
+        except Exception:
+            self._lm_studio_up = False
 
     def _candidates(self, req: CompletionRequest, preferred: Optional[List[str]] = None):
         """Models to try, in order: the requested model, any caller-preferred
@@ -1176,9 +1199,17 @@ class NeuralBrain:
             models = [m for m in models if cap in m.capabilities]
         if local_only: models = [m for m in models if m.is_local]
         if category: models = [m for m in models if m.category == category]
+        def usable(m: ModelConfig) -> bool:
+            """Could a request to this model be served right now?"""
+            provider = self.providers.get(m.provider)
+            if not provider or not provider.enabled or not self.is_available(m.id):
+                return False
+            return provider.is_local or bool(provider.api_key) or bool(m.endpoint)
+
         return [{"id": m.id, "name": m.name, "provider": m.provider.value,
                  "is_local": m.is_local, "category": m.category,
                  "cost": m.cost_per_1k_input + m.cost_per_1k_output,
+                 "price_known": m.price_known, "available": usable(m),
                  "capabilities": [c.value for c in m.capabilities]} for m in models]
 
 

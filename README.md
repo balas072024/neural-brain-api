@@ -294,6 +294,35 @@ Exact-match cache keyed on everything that can change the answer: messages, syst
 - `ensemble/smart`, `ensemble/fastest` and `ensemble/strongest` stream token by token. `ensemble/consensus` and `ensemble/chain` need complete answers first, so they arrive as one chunk.
 - Streams are not cached. Tool calls stream as OpenAI-style `tool_calls` deltas. Gemini streams natively.
 
+## Chat and voice screen
+
+Open `http://localhost:8200/` for a chat screen served by the gateway itself: no install, no build step, nothing loaded from other sites.
+
+- **Chat**: streams answers, lets you pick any model that is actually usable right now (installed locally, or behind a provider key you set), and shows which model answered, whether it ran on this machine, tokens, cost and time. "Good answer / Poor answer" feeds the router.
+- **Voice**: tap the kolam and talk. Your speech is transcribed, the model answers, and the reply is spoken sentence by sentence while it is still being written. Tap again to interrupt. With "Keep listening after each reply" on, it is a hands-free conversation and you can talk over it.
+- From another device, open it over https and enter your access key under Settings. Browsers only allow the microphone on `localhost` or https.
+
+Voice uses whichever speech backends are configured:
+
+| Backend | Set | Listens | Speaks |
+|---|---|---|---|
+| Local server (any OpenAI-compatible one) | `NEURAL_BRAIN_STT_URL`, `NEURAL_BRAIN_TTS_URL` | yes | yes |
+| Groq | `GROQ_API_KEY` | yes | if `NEURAL_BRAIN_GROQ_TTS_MODEL` is set |
+| OpenAI | `OPENAI_API_KEY` | yes | yes |
+| Sarvam | `SARVAM_API_KEY` | yes | yes |
+
+Local goes first, then cloud; if one fails the next is tried. Tamil and other Indian languages go to Sarvam first when its key is set. With no backend at all, the screen uses the browser's built-in speech recognition and voice.
+
+The same thing is available to your own apps, in OpenAI's shape:
+
+```bash
+curl http://localhost:8200/api/v1/audio/transcriptions -F file=@question.webm -F language=ta
+curl http://localhost:8200/api/v1/audio/speech -H "Content-Type: application/json" \
+     -d '{"input": "வணக்கம்"}' --output reply.mp3
+```
+
+`GET /api/v1/audio/capabilities` lists what is configured. Conversations on the screen are kept in memory only and are gone when the page reloads.
+
 ## Tool calling
 
 Send tools the OpenAI way (`tools`, `tool_choice`, then `role: "tool"` results) and get `tool_calls` back in the OpenAI shape, whichever provider answers. Neural Brain translates for Anthropic and Ollama. Bare `{name, description, parameters}` and Anthropic-style `input_schema` definitions are accepted too.
