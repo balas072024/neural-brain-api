@@ -295,3 +295,31 @@ def test_model_list_says_what_is_actually_usable(http):
     assert all(m["available"] for m in usable) and len(usable) <= len(models)
     # no cloud key is set in tests, so no cloud model may claim to be usable
     assert not [m for m in usable if not m["is_local"]]
+
+
+async def test_requests_suit_a_whisper_cpp_server(brain, monkeypatch):
+    """whisper.cpp's server (run with --inference-path /v1/audio/transcriptions) reads
+    `file`, `language` and `response_format`, needs no key, and answers {"text": ...}."""
+    seen = {}
+
+    async def inference(request):
+        form = await request.post()
+        seen.update({k: (v if isinstance(v, str) else "<file>") for k, v in form.items()})
+        seen["auth"] = request.headers.get("Authorization")
+        return web.json_response({"text": " வணக்கம்\n"})
+    app = web.Application()
+    app.router.add_post("/v1/audio/transcriptions", inference)
+    server = TestServer(app)
+    await server.start_server()
+    try:
+        monkeypatch.setenv("NEURAL_BRAIN_STT_URL", str(server.make_url("")).rstrip("/") + "/v1")
+        out = await brain.audio.transcribe(CLIP, filename="speech.webm", content_type="audio/webm",
+                                           language="ta")
+        assert out["text"] == "வணக்கம்" and out["backend"] == "local"
+        assert seen["file"] == "<file>" and seen["language"] == "ta" and seen["response_format"] == "json"
+        assert seen["auth"] is None
+        seen.clear()
+        await brain.audio.transcribe(CLIP)                    # no language: let the server detect it
+        assert "language" not in seen
+    finally:
+        await brain.close(); await server.close()

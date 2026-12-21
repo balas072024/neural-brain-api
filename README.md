@@ -313,6 +313,25 @@ Voice uses whichever speech backends are configured:
 
 Local goes first, then cloud; if one fails the next is tried. Tamil and other Indian languages go to Sarvam first when its key is set. With no backend at all, the screen uses the browser's built-in speech recognition and voice.
 
+### Fully local listening with whisper.cpp
+
+If you have [whisper.cpp](https://github.com/ggerganov/whisper.cpp) (`brew install whisper-cpp`), its server can stand in for a cloud speech-to-text service. Nothing you say leaves the machine.
+
+```bash
+# 1. start whisper.cpp's server on the path Neural Brain calls
+whisper-server -m models/ggml-large-v3-turbo.bin -l auto \
+    --host 127.0.0.1 --port 8178 \
+    --inference-path /v1/audio/transcriptions --convert --tmp-dir /tmp
+
+# 2. tell Neural Brain where it is (in .env)
+NEURAL_BRAIN_STT_URL=http://127.0.0.1:8178/v1
+```
+
+- `--inference-path` puts the server on the OpenAI-style path.
+- `--convert` lets it accept what browsers record (WebM, MP4); it needs `ffmpeg` installed.
+- `-l auto` detects the language. Without it the server assumes English.
+- Use a multilingual model (no `.en` in the name) for Tamil and other languages; `large-v3-turbo` is the accurate choice, `small` the quick one.
+
 The same thing is available to your own apps, in OpenAI's shape:
 
 ```bash
