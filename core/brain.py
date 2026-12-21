@@ -84,6 +84,7 @@ class NeuralBrain:
         self._rate_counters: Dict[str, List[float]] = defaultdict(list)
         self._sessions: Dict[str, Any] = {}  # Connection pool: provider → aiohttp.ClientSession
         self._installed_ollama_models: set = set()  # Track what's actually installed
+        self._ollama_checked_at: float = 0.0        # last time Ollama was asked
         # request_id -> (model_id, query_type), so feedback can name a request instead of a model
         self._recent_requests: "OrderedDict[str, tuple]" = OrderedDict()
         self._judge_tasks: set = set()
@@ -229,6 +230,32 @@ class NeuralBrain:
             if req.routing_strategy == RoutingStrategy.LOCAL_FIRST:
                 req.routing_strategy = preset.get("routing_strategy", RoutingStrategy.LOCAL_FIRST)
 
+    def is_available(self, model_id: str) -> bool:
+        """False for an Ollama model that Ollama says is not installed.
+
+        The catalog lists many Ollama models; most machines have a few. Until
+        Ollama has answered once, nothing is ruled out."""
+        model = self.models.get(model_id)
+        if model is None or not model.enabled:
+            return False
+        if model.provider != ProviderType.OLLAMA or not self._installed_ollama_models:
+            return True
+        default = "http://localhost:11434"
+        if model.endpoint and model.endpoint not in (default, os.getenv("OLLAMA_URL", default)):
+            return True   # a different Ollama server; we only know this one's list
+        installed = self._installed_ollama_models
+        return model_id in installed or (":" not in model_id.split("/", 1)[-1]
+                                         and f"{model_id}:latest" in installed)
+
+    async def _refresh_ollama_if_stale(self, max_age: float = 300.0):
+        """Models get pulled and removed while the gateway runs."""
+        if ProviderType.OLLAMA not in self.providers:
+            return
+        if time.time() - self._ollama_checked_at < max_age:
+            return
+        self._ollama_checked_at = time.time()   # also throttles retries while Ollama is down
+        await self.discover_ollama_models()
+
     def _candidates(self, req: CompletionRequest, preferred: Optional[List[str]] = None):
         """Models to try, in order: the requested model, any caller-preferred
         fallbacks, then the router's picks. Returns (models, pinned) where
@@ -236,10 +263,14 @@ class NeuralBrain:
         ordered: List[ModelConfig] = []
         for mid in [req.model] + list(preferred or []):
             m = self.models.get(mid) if mid else None
-            if m is not None and m.enabled and m not in ordered:
+            if m is not None and m not in ordered and self.is_available(mid):
                 ordered.append(m)
         pinned = list(ordered)
-        for m in self.router.select_model(req, query_type=getattr(req, '_query_type', ''))[:7]:
+        # Filter before taking the top 7: otherwise seven uninstalled catalog
+        # models can use up every attempt while installed ones are never tried.
+        routed = [m for m in self.router.select_model(req, query_type=getattr(req, '_query_type', ''))
+                  if self.is_available(m.id)]
+        for m in routed[:7]:
             if m not in ordered:
                 ordered.append(m)
         return ordered, pinned
@@ -294,6 +325,7 @@ class NeuralBrain:
     async def complete(self, req: CompletionRequest,
                        preferred: Optional[List[str]] = None) -> CompletionResponse:
         self._apply_preset(req)
+        await self._refresh_ollama_if_stale()
 
         cached = self.cache.get(req)
         if cached:
@@ -399,6 +431,7 @@ class NeuralBrain:
         """
         req.stream = True
         self._apply_preset(req)
+        await self._refresh_ollama_if_stale()
         query_type = getattr(req, '_query_type', '') or 'general'
         result = result if result is not None else StreamResult()
 
@@ -986,10 +1019,14 @@ class NeuralBrain:
             resp = await session.get(f"{url}/api/tags", timeout=aiohttp.ClientTimeout(total=5))
             data = await resp.json()
             models = []
+            self._ollama_checked_at = time.time()
+            # Rebuild rather than add: models removed from Ollama must drop out.
+            self._installed_ollama_models = {f"ollama/{m['name']}" for m in data.get("models", [])}
             for m in data.get("models", []):
                 name = m["name"]
                 model_id = f"ollama/{name}"
-                self._installed_ollama_models.add(model_id)
+                if "embed" in name.lower():
+                    continue  # not a chat model; embed() finds these by name
                 if model_id not in self.models:
                     self.add_custom_model(
                         model_id=model_id, provider="ollama", name=f"{name} (Local)",

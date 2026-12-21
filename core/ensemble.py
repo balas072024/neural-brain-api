@@ -281,6 +281,18 @@ class EnsembleEngine:
             "single_calls": 0,
         }
 
+    @staticmethod
+    def _size_rank(model_id: str) -> float:
+        m = re.search(r"(\d+(?:\.\d+)?)b\b", model_id.split(":", 1)[-1].lower())
+        return -float(m.group(1)) if m else 1.0
+
+    def _usable(self, model_id: str) -> bool:
+        """In the catalog, enabled and - for Ollama - actually installed."""
+        check = getattr(self.brain, "is_available", None)
+        if check is not None:
+            return check(model_id)
+        return model_id in self.brain.models and self.brain.models[model_id].enabled
+
     def classify_query(self, messages: List[Dict], system: str = "") -> ClassificationResult:
         user_text = ""
         has_image = False
@@ -323,10 +335,15 @@ class EnsembleEngine:
             confidence = scores[best_type] / total if total > 0 else 0.5
 
         specialists = SPECIALIST_MODELS.get(best_type, SPECIALIST_MODELS[QueryType.GENERAL])
-        available = [m for m in specialists if m in self.brain.models and self.brain.models[m].enabled]
+        available = [m for m in specialists if self._usable(m)]
         if not available:
-            available = [m.id for m in self.brain.models.values()
-                        if m.provider.value == "ollama" and m.enabled]
+            # None of the catalog's specialists is installed here. Use what is,
+            # larger models first (size read from tags like "27b"); names with
+            # no size - custom or fine-tuned models - go last.
+            available = sorted(
+                (m.id for m in self.brain.models.values()
+                 if m.provider.value == "ollama" and self._usable(m.id)),
+                key=self._size_rank)
 
         # v3.0: Rerank using learned performance data if available
         if hasattr(self.brain, 'learning') and self.brain.learning:
@@ -365,7 +382,7 @@ class EnsembleEngine:
         if mode == "fastest":
             ranked = [JUDGE_MODELS[0]] + ranked
         elif mode == "strongest":
-            ranked = [m for m in STRONGEST_MODELS if m in self.brain.models][:1] + ranked
+            ranked = [m for m in STRONGEST_MODELS if self._usable(m)][:1] + ranked
         seen, models = set(), []
         for m in ranked:
             if m not in seen:
@@ -407,7 +424,7 @@ class EnsembleEngine:
                 qtype, classification.confidence, start)
         if mode == "strongest":
             for m in STRONGEST_MODELS:
-                if m in self.brain.models:
+                if self._usable(m):
                     return await self._single_model(
                         m, messages, system, temperature, max_tokens,
                         qtype, classification.confidence, start)
@@ -603,10 +620,10 @@ Return verified response directly."""}]
     def _get_judge_model(self, exclude=None) -> str:
         exclude = exclude or []
         for m in JUDGE_MODELS:
-            if m not in exclude and m in self.brain.models:
+            if m not in exclude and self._usable(m):
                 return m
         for m in self.brain.models.values():
-            if m.is_local and m.id not in exclude:
+            if m.is_local and m.id not in exclude and self._usable(m.id):
                 return m.id
         return JUDGE_MODELS[0]
 
