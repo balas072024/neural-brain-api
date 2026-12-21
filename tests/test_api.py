@@ -25,7 +25,7 @@ def api(monkeypatch):
                                   latency_ms=100, request_id="req-abc")
     monkeypatch.setattr(brain, "_call_provider", fake_call)
     brain.cache.clear()
-    return TestClient(main.app, client=LOCAL)
+    return TestClient(main.app, client=LOCAL, base_url="http://127.0.0.1:8200")
 
 
 def chat(api, **extra):

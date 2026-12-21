@@ -28,6 +28,7 @@ CLOUD PROVIDERS (optional, for users with API keys):
   HuggingFace, Mistral, xAI, DeepSeek, LM Studio, vLLM, Custom
 """
 import os
+import re
 import copy
 import json
 import time
@@ -86,6 +87,8 @@ class NeuralBrain:
         # request_id -> (model_id, query_type), so feedback can name a request instead of a model
         self._recent_requests: "OrderedDict[str, tuple]" = OrderedDict()
         self._judge_tasks: set = set()
+        # model id -> request parameters that model has rejected (learned at runtime)
+        self._param_quirks: Dict[str, set] = defaultdict(set)
 
         # v4.0: Self-learning, quantization, distillation
         self.learning = None      # Initialized lazily
@@ -587,10 +590,47 @@ class NeuralBrain:
             body["stream"] = True
             if model.provider in self._STREAM_USAGE_PROVIDERS:
                 body["stream_options"] = {"include_usage": True}
+        if model.provider == ProviderType.OPENAI:
+            # OpenAI deprecated max_tokens; its reasoning models reject it outright.
+            body["max_completion_tokens"] = body.pop("max_tokens")
+        self._apply_param_quirks(model, body)
         headers = {"Content-Type": "application/json"}
         if key: headers["Authorization"] = f"Bearer {key}"
         if provider and provider.headers: headers.update(provider.headers)
         return f"{base_url}/chat/completions", headers, body
+
+    # Parameters a model may refuse. Anything else in a 400 is a real error.
+    _DROPPABLE_PARAMS = ("temperature", "top_p", "stop", "max_tokens", "max_completion_tokens",
+                         "stream_options", "response_format", "tool_choice",
+                         "frequency_penalty", "presence_penalty")
+    _UNSUPPORTED_PARAM = re.compile(
+        r"(?:unsupported|unrecognized|unknown|not supported)[^'\"`]{0,60}['\"`]([a-z_]+)['\"`]", re.I)
+
+    def _apply_param_quirks(self, model: ModelConfig, body: Dict):
+        for param in self._param_quirks.get(model.id, ()):
+            if param == "max_tokens" and "max_tokens" in body:
+                body["max_completion_tokens"] = body.pop("max_tokens")
+            elif param == "max_completion_tokens" and "max_completion_tokens" in body:
+                body["max_tokens"] = body.pop("max_completion_tokens")
+            else:
+                body.pop(param, None)
+
+    def _learn_param_quirk(self, model: ModelConfig, status: int, error_text: str) -> bool:
+        """Models differ in which request parameters they accept (reasoning models
+        refuse temperature and max_tokens, older deployments refuse
+        max_completion_tokens). When a 400 names a parameter we sent, remember it
+        for that model so the caller can retry without it. True = worth retrying."""
+        if status != 400:
+            return False
+        m = self._UNSUPPORTED_PARAM.search(error_text or "")
+        if not m:
+            return False
+        param = m.group(1).lower()
+        if param not in self._DROPPABLE_PARAMS or param in self._param_quirks[model.id]:
+            return False
+        self._param_quirks[model.id].add(param)
+        logger.info(f"{model.id} does not accept '{param}'; adjusting requests to it")
+        return True
 
     def _ollama_request(self, model: ModelConfig, req: CompletionRequest, stream: bool):
         messages = []
@@ -727,13 +767,19 @@ class NeuralBrain:
     async def _call_openai_compatible(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
         import aiohttp
         provider = self.providers.get(model.provider)
-        url, headers, body = self._openai_request(model, req, stream=False)
         session = await self._get_session(model.provider.value)
-        resp = await session.post(url, headers=headers, json=body,
-                                  timeout=aiohttp.ClientTimeout(total=provider.timeout_seconds if provider else 120))
-        data = await resp.json()
-        if resp.status != 200:
-            raise RuntimeError(f"{model.provider.value} error: {data}")
+        for _attempt in range(4):
+            url, headers, body = self._openai_request(model, req, stream=False)
+            resp = await session.post(url, headers=headers, json=body,
+                                      timeout=aiohttp.ClientTimeout(total=provider.timeout_seconds if provider else 120))
+            if resp.status == 200:
+                data = await resp.json()
+                break
+            text = await resp.text()
+            if not self._learn_param_quirk(model, resp.status, text):
+                raise RuntimeError(f"{model.provider.value} error {resp.status}: {text[:500]}")
+        else:
+            raise RuntimeError(f"{model.provider.value} kept rejecting request parameters")
         choice = data["choices"][0]
         message = choice.get("message", {})
         return CompletionResponse(
@@ -868,10 +914,23 @@ class NeuralBrain:
                         yield text
 
         else:
-            url, headers, body = self._openai_request(model, req, stream=True)
             session = await self._get_session(model.provider.value)
-            async with session.post(url, headers=headers, json=body) as resp:
-                await self._raise_for_stream_status(resp, model.provider.value)
+            resp = None
+            for _attempt in range(4):
+                # Nothing has been yielded yet, so a parameter this model refuses
+                # can be learned and the request re-sent.
+                url, headers, body = self._openai_request(model, req, stream=True)
+                candidate = await session.post(url, headers=headers, json=body)
+                if candidate.status == 200:
+                    resp = candidate
+                    break
+                text = await candidate.text()
+                candidate.release()
+                if not self._learn_param_quirk(model, candidate.status, text):
+                    raise RuntimeError(f"{model.provider.value} error {candidate.status}: {text[:300]}")
+            if resp is None:
+                raise RuntimeError(f"{model.provider.value} kept rejecting request parameters")
+            try:
                 async for chunk in self._sse_json(resp):
                     if chunk.get("error"):
                         err = chunk["error"]
@@ -892,6 +951,8 @@ class NeuralBrain:
                         yield {"tool_calls": delta["tool_calls"]}
                     if delta.get("content"):
                         yield delta["content"]
+            finally:
+                resp.close()   # also when the caller stops reading mid-answer
 
     @staticmethod
     def _ollama_endpoint(model: ModelConfig) -> str:

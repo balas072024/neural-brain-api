@@ -489,7 +489,7 @@ PARAMETER num_ctx 8192
                         domain: str, num_samples: int = 50) -> DistillationJob:
         """Start a background distillation job."""
         import hashlib
-        job_id = hashlib.md5(f"{teacher_model}{student_model}{domain}{time.time()}".encode()).hexdigest()[:12]
+        job_id = hashlib.md5(f"{teacher_model}{student_model}{domain}{time.time()}".encode(), usedforsecurity=False).hexdigest()[:12]
 
         job = DistillationJob(
             id=job_id,

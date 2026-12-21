@@ -272,7 +272,7 @@ def api(monkeypatch):
     monkeypatch.setattr(b, "_stream_provider", b._stream_provider)  # restored after the test
     plans = {}
     calls = script(b, plans)
-    c = TestClient(main.app, client=("127.0.0.1", 50000))
+    c = TestClient(main.app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1:8200")
     c.plans, c.calls = plans, calls
     return c
 
@@ -351,7 +351,7 @@ def test_ensemble_non_stream_reports_real_usage(api, monkeypatch):
 
 def test_websocket_stream_ends_with_usage(api):
     api.plans["test/alpha"] = ["a", "b"]
-    with api.websocket_connect("/ws") as ws:
+    with api.websocket_connect("ws://127.0.0.1:8200/ws") as ws:
         ws.send_text(json.dumps({"type": "chat", "model": "test/alpha", "messages": MSG}))
         assert ws.receive_json() == {"type": "chunk", "content": "a"}
         assert ws.receive_json() == {"type": "chunk", "content": "b"}
@@ -363,7 +363,7 @@ def test_websocket_stream_ends_with_usage(api):
 def test_websocket_reports_failure_and_stays_open(api):
     for m in main.brain.models:
         api.plans[m] = [RuntimeError("down")]
-    with api.websocket_connect("/ws") as ws:
+    with api.websocket_connect("ws://127.0.0.1:8200/ws") as ws:
         ws.send_text(json.dumps({"type": "chat", "model": "test/alpha", "messages": MSG}))
         assert ws.receive_json()["type"] == "error"
         ws.send_text(json.dumps({"type": "ping"}))

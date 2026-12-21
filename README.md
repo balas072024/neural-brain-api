@@ -269,6 +269,8 @@ Two roles:
 
 Any new non-GET endpoint is admin-only until it is added to `CLIENT_WRITE_PATHS` in `api/security.py`.
 
+Keyless local mode also refuses browser-borne requests: pages from other sites calling `localhost` (CSRF, cross-site WebSocket) and DNS-rebinding hostnames. curl, SDKs and local apps are unaffected. To let a browser app on another origin use it without keys, list that origin in `NEURAL_BRAIN_CORS_ORIGINS`.
+
 ```bash
 # Serve your network
 python -c "import secrets; print(secrets.token_urlsafe(32))"   # make a key

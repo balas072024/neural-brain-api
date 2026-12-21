@@ -11,7 +11,7 @@ LOCAL = ("127.0.0.1", 50000)
 
 
 def client(peer):
-    return TestClient(app, client=peer)
+    return TestClient(app, client=peer, base_url="http://127.0.0.1:8200")
 
 
 def bearer(key):
@@ -141,17 +141,63 @@ def test_cors_allows_localhost_and_not_other_sites():
 
 def test_websocket_refuses_remote_caller_without_key():
     with pytest.raises(WebSocketDisconnect):
-        with client(REMOTE).websocket_connect("/ws"):
+        with client(REMOTE).websocket_connect("ws://127.0.0.1:8200/ws"):
             pass
 
 
 def test_websocket_accepts_key_in_query(keys):
-    with client(REMOTE).websocket_connect("/ws?api_key=client-one") as ws:
+    with client(REMOTE).websocket_connect("ws://127.0.0.1:8200/ws?api_key=client-one") as ws:
         ws.send_text('{"type": "ping"}')
         assert ws.receive_json() == {"type": "pong"}
 
 
 def test_websocket_accepts_loopback_with_zero_config():
-    with client(LOCAL).websocket_connect("/ws") as ws:
+    with client(LOCAL).websocket_connect("ws://127.0.0.1:8200/ws") as ws:
         ws.send_text('{"type": "ping"}')
         assert ws.receive_json() == {"type": "pong"}
+
+
+# ── browser-borne attacks on zero-config local mode ──
+
+EVIL = {"Origin": "https://evil.example"}
+
+
+@pytest.mark.parametrize("path", ["/api/v1/learning/reset", "/api/cache/clear", "/api/v1/learning/save"])
+def test_a_web_page_cannot_fire_admin_actions_at_localhost(path):
+    """CSRF: these POSTs need no body, so a page can send them without a preflight."""
+    assert client(LOCAL).post(path, headers=EVIL).status_code == 401
+
+
+def test_a_web_page_cannot_read_or_use_the_local_gateway():
+    c = client(LOCAL)
+    assert c.get("/api/usage", headers=EVIL).status_code == 401
+    assert c.get("/api/usage", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 401
+    with pytest.raises(WebSocketDisconnect):
+        with c.websocket_connect("ws://127.0.0.1:8200/ws", headers=EVIL):
+            pass
+
+
+def test_dns_rebinding_is_refused():
+    """The attacker's hostname resolves to 127.0.0.1, so the browser sees same-origin."""
+    rebound = TestClient(app, client=LOCAL, base_url="http://attacker.example:8200")
+    assert rebound.get("/api/usage").status_code == 401
+    assert rebound.post("/api/cache/clear").status_code == 401
+
+
+@pytest.mark.parametrize("base", ["http://localhost:8200", "http://127.0.0.1:8200", "http://[::1]:8200"])
+def test_every_way_of_naming_this_machine_still_works(base):
+    c = TestClient(app, client=LOCAL, base_url=base)
+    assert c.get("/api/status").status_code == 200
+    assert c.get("/api/status", headers={"Origin": "http://localhost:3000"}).status_code == 200
+
+
+def test_an_explicitly_allowed_origin_may_use_local_mode(monkeypatch):
+    monkeypatch.setenv("NEURAL_BRAIN_CORS_ORIGINS", "https://app.example.com")
+    c = client(LOCAL)
+    assert c.get("/api/status", headers={"Origin": "https://app.example.com"}).status_code == 200
+    assert c.get("/api/status", headers=EVIL).status_code == 401
+
+
+def test_keys_still_work_from_any_origin_or_host(keys):
+    c = TestClient(app, client=REMOTE, base_url="https://brain.example.com")
+    assert c.get("/api/status", headers={**EVIL, **bearer("client-one")}).status_code == 200

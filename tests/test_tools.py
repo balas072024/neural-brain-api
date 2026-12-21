@@ -303,7 +303,7 @@ def api(monkeypatch):
     monkeypatch.setattr(b, "_call_provider", fake_call)
     monkeypatch.setattr(b, "_stream_provider", fake_stream)
     b.cache.clear()
-    c = TestClient(main.app, client=("127.0.0.1", 50000))
+    c = TestClient(main.app, client=("127.0.0.1", 50000), base_url="http://127.0.0.1:8200")
     c.seen = seen
     return c
 

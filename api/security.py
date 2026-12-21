@@ -14,10 +14,17 @@ Keys are sent the OpenAI way (``Authorization: Bearer <key>``) or as
 ``x-api-key: <key>``.
 
 Zero-config local mode: when no keys are configured, requests are accepted
-only from a *direct* loopback connection. A request that arrives on loopback
-but carries proxy headers (Cloudflare Tunnel, nginx, ngrok ...) came from
-somewhere else and is treated as remote, so a tunnel in front of an
-unconfigured gateway is refused instead of silently opened to the internet.
+only from a *trusted local* caller. Being connected from 127.0.0.1 is not
+enough, because three things can make a remote party's request arrive that way:
+
+  - a tunnel or reverse proxy on this machine (Cloudflare Tunnel, nginx,
+    ngrok): detected by the proxy headers it adds;
+  - a web page open in a browser on this machine calling localhost (CSRF,
+    cross-site WebSocket): detected by its Origin / Sec-Fetch-Site header;
+  - DNS rebinding, where the attacker's hostname is pointed at 127.0.0.1 so
+    the browser treats it as same-origin: detected by the Host header.
+
+All three are refused. Scripts, curl, SDKs and local apps are unaffected.
 
 Default-deny: every route needs at least the client role unless it is listed
 in PUBLIC_PATHS, and every non-GET route needs the admin role unless it is
@@ -87,6 +94,41 @@ def presented_key(conn: HTTPConnection, allow_query: bool = False) -> str:
     return ""
 
 
+_LOCAL_NAMES = {"localhost", "127.0.0.1", "::1"}
+
+
+def _hostname(value: str) -> str:
+    """Host part of a Host header or an origin, without scheme, port or brackets."""
+    value = (value or "").strip().lower()
+    if "://" in value:
+        value = value.split("://", 1)[1]
+    value = value.split("/", 1)[0]
+    if value.startswith("["):                 # [::1]:8200
+        return value[1:].split("]", 1)[0]
+    return value.rsplit(":", 1)[0] if value.count(":") == 1 else value
+
+
+def _configured_origins() -> List[str]:
+    raw = os.getenv("NEURAL_BRAIN_CORS_ORIGINS", "")
+    return [o.strip().rstrip("/").lower() for o in raw.split(",") if o.strip() and o.strip() != "*"]
+
+
+def is_trusted_local(conn: HTTPConnection) -> bool:
+    """A direct loopback caller that is not a browser acting for another site."""
+    if not is_direct_loopback(conn):
+        return False
+    # DNS rebinding: the request is addressed to some other name.
+    if _hostname(conn.headers.get("host", "")) not in _LOCAL_NAMES:
+        return False
+    # CSRF / cross-site WebSocket: a page from another site is driving the browser.
+    origin = conn.headers.get("origin", "").strip().rstrip("/").lower()
+    if origin and _hostname(origin) not in _LOCAL_NAMES and origin not in _configured_origins():
+        return False
+    if conn.headers.get("sec-fetch-site", "").lower() == "cross-site" and not origin:
+        return False
+    return True
+
+
 def is_direct_loopback(conn: HTTPConnection) -> bool:
     if any(h in conn.headers for h in PROXY_HEADERS):
         return False
@@ -125,7 +167,7 @@ def authorize(conn: HTTPConnection, role: str, allow_query: bool = False) -> str
             return "client"
         raise AuthError(401, "Invalid API key.")
 
-    local = is_direct_loopback(conn)
+    local = is_trusted_local(conn)
     if role == "admin":
         if not akey and local:
             return "admin"
