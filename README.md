@@ -283,6 +283,15 @@ Other defaults: CORS allows localhost origins only (`NEURAL_BRAIN_CORS_ORIGINS` 
 
 Exact-match cache keyed on everything that can change the answer: messages, system, model, provider, product, routing strategy, tools, `response_format`, stop, temperature, `top_p`, `max_tokens`. Only `temperature=0` requests are cached; set `NEURAL_BRAIN_CACHE_SAMPLED=true` to also cache sampled requests. Cache hits report `cached: true` and zero cost.
 
+## Streaming
+
+`"stream": true` returns OpenAI-style `chat.completion.chunk` events: content deltas, a final chunk with `finish_reason`, then one chunk with `usage`, `cost_usd`, `ttft_ms` and `request_id`, then `[DONE]`.
+
+- Streams get the same routing, rate limits, usage tracking and learning as normal requests.
+- If a model fails before sending anything, the next candidate takes over. Once text has been sent, a failure is reported as an `error` event instead - switching models mid-answer would splice two answers together.
+- `ensemble/smart`, `ensemble/fastest` and `ensemble/strongest` stream token by token. `ensemble/consensus` and `ensemble/chain` need complete answers first, so they arrive as one chunk.
+- Streams are not cached. Tool calls are not streamed yet; use a normal request for tools. Gemini models answer in a single chunk.
+
 ## How the router learns
 
 Routing weight per model and query type = success rate (30%) + quality (30%) + latency (20%) + user feedback (20%). Quality comes only from evidence:

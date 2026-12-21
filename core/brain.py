@@ -176,6 +176,23 @@ class CompletionResponse:
 
 
 @dataclass
+class StreamResult:
+    """Filled in while a stream runs, so the caller can report what happened.
+
+    ``model`` and ``provider`` are set before the first chunk is yielded; the
+    rest is final once the generator is exhausted."""
+    model: str = ""
+    provider: str = ""
+    request_id: str = ""
+    usage: Dict[str, int] = field(default_factory=dict)
+    finish_reason: str = "stop"
+    cost: float = 0.0
+    latency_ms: float = 0.0
+    ttft_ms: float = 0.0          # time to first token
+    models_tried: List[str] = field(default_factory=list)
+
+
+@dataclass
 class EmbeddingRequest:
     texts: List[str]
     model: str = ""
@@ -1408,7 +1425,7 @@ class NeuralBrain:
     def register_product(self, product_name: str, preset: Dict):
         self.product_presets[product_name] = preset
 
-    async def complete(self, req: CompletionRequest) -> CompletionResponse:
+    def _apply_preset(self, req: CompletionRequest):
         if req.product and req.product in self.product_presets:
             preset = self.product_presets[req.product]
             if not req.model:
@@ -1417,6 +1434,71 @@ class NeuralBrain:
                 req.required_capabilities = preset.get("required_capabilities", [])
             if req.routing_strategy == RoutingStrategy.LOCAL_FIRST:
                 req.routing_strategy = preset.get("routing_strategy", RoutingStrategy.LOCAL_FIRST)
+
+    def _candidates(self, req: CompletionRequest, preferred: Optional[List[str]] = None):
+        """Models to try, in order: the requested model, any caller-preferred
+        fallbacks, then the router's picks. Returns (models, pinned) where
+        pinned models are tried even if their provider is not configured."""
+        ordered: List[ModelConfig] = []
+        for mid in [req.model] + list(preferred or []):
+            m = self.models.get(mid) if mid else None
+            if m is not None and m.enabled and m not in ordered:
+                ordered.append(m)
+        pinned = list(ordered)
+        for m in self.router.select_model(req, query_type=getattr(req, '_query_type', ''))[:7]:
+            if m not in ordered:
+                ordered.append(m)
+        return ordered, pinned
+
+    def _admit(self, model: ModelConfig, pinned: List[ModelConfig]) -> Optional[str]:
+        """None if the model may be called now, else the reason it may not."""
+        provider = self.providers.get(model.provider)
+        if model not in pinned and (not provider or not provider.enabled):
+            return "provider not configured"
+        if provider and not self._check_rate_limit(model.provider.value, provider.rate_limit_rpm):
+            return f"rate limit reached for {model.provider.value}"
+        return None
+
+    def _record_failure(self, req: CompletionRequest, model: ModelConfig,
+                        query_type: str, error: Exception):
+        logger.warning(f"Provider {model.provider.value}/{model.id} failed: {error}")
+        self.usage.record_error(req, model.provider.value, model.id, str(error))
+        model.success_rate = max(0, model.success_rate - 5)
+        if self.learning:
+            self.learning.record_request(
+                model_id=model.id, query_type=query_type, latency_ms=0, success=False)
+
+    def _record_success(self, req: CompletionRequest, model: ModelConfig,
+                        resp: CompletionResponse, query_type: str):
+        """Usage, model stats and learning for one answered request.
+        Shared by the buffered and the streaming path."""
+        self.usage.record(req, resp)
+        model.total_requests += 1
+        model.total_tokens += resp.usage.get("total_tokens", 0)
+        model.total_cost += resp.cost
+        model.success_rate = min(100.0, model.success_rate + 1)
+        model.avg_latency_ms = (model.avg_latency_ms * 0.9 + resp.latency_ms * 0.1) if model.avg_latency_ms > 0 else resp.latency_ms
+
+        self._remember_request(resp.request_id, model.id, query_type)
+        if self.learning:
+            # Quality comes from evidence only (see core/quality.py). None means
+            # "no signal": latency is scored separately and is not quality.
+            score = quality_signals.assess_response(
+                resp.content, finish_reason=resp.finish_reason, query_type=query_type,
+                tool_calls=resp.tool_calls,
+                wants_json=quality_signals.wants_json(req.response_format),
+            )
+            self.learning.record_request(
+                model_id=model.id, query_type=query_type,
+                latency_ms=resp.latency_ms, success=True,
+                tokens=resp.usage.get("total_tokens", 0),
+                quality_score=-1 if score is None else score,
+            )
+            if score is None:
+                self._maybe_judge(req, resp, model, query_type)
+
+    async def complete(self, req: CompletionRequest) -> CompletionResponse:
+        self._apply_preset(req)
 
         cached = self.cache.get(req)
         if cached:
@@ -1427,61 +1509,22 @@ class NeuralBrain:
 
         # One path for every request: the explicitly requested model goes first,
         # then the router's picks. Rate limits, usage and learning apply to all.
-        explicit = self.models.get(req.model) if req.model else None
-        candidates: List[ModelConfig] = []
-        if explicit is not None and explicit.enabled:
-            candidates.append(explicit)
-        for m in self.router.select_model(req, query_type=getattr(req, '_query_type', ''))[:7]:
-            if m is not explicit:
-                candidates.append(m)
-
+        candidates, pinned = self._candidates(req)
         last_error = None
         for model in candidates:
-            provider = self.providers.get(model.provider)
-            if model is not explicit and (not provider or not provider.enabled):
-                continue
-            if provider and not self._check_rate_limit(model.provider.value, provider.rate_limit_rpm):
-                last_error = RuntimeError(f"rate limit reached for {model.provider.value}")
+            refused = self._admit(model, pinned)
+            if refused:
+                if "rate limit" in refused:
+                    last_error = RuntimeError(refused)
                 continue
             try:
                 resp = await self._call_provider(model, req)
             except Exception as e:
                 last_error = e
-                logger.warning(f"Provider {model.provider.value}/{model.id} failed: {e}")
-                self.usage.record_error(req, model.provider.value, model.id, str(e))
-                model.success_rate = max(0, model.success_rate - 5)
-                if self.learning:
-                    self.learning.record_request(
-                        model_id=model.id, query_type=query_type,
-                        latency_ms=0, success=False,
-                    )
+                self._record_failure(req, model, query_type, e)
                 continue
-
             self.cache.set(req, resp)
-            self.usage.record(req, resp)
-            model.total_requests += 1
-            model.total_tokens += resp.usage.get("total_tokens", 0)
-            model.total_cost += resp.cost
-            model.success_rate = min(100.0, model.success_rate + 1)
-            model.avg_latency_ms = (model.avg_latency_ms * 0.9 + resp.latency_ms * 0.1) if model.avg_latency_ms > 0 else resp.latency_ms
-
-            self._remember_request(resp.request_id, model.id, query_type)
-            if self.learning:
-                # Quality comes from evidence only (see core/quality.py). None means
-                # "no signal": latency is scored separately and is not quality.
-                score = quality_signals.assess_response(
-                    resp.content, finish_reason=resp.finish_reason, query_type=query_type,
-                    tool_calls=resp.tool_calls,
-                    wants_json=quality_signals.wants_json(req.response_format),
-                )
-                self.learning.record_request(
-                    model_id=model.id, query_type=query_type,
-                    latency_ms=resp.latency_ms, success=True,
-                    tokens=resp.usage.get("total_tokens", 0),
-                    quality_score=-1 if score is None else score,
-                )
-                if score is None:
-                    self._maybe_judge(req, resp, model, query_type)
+            self._record_success(req, model, resp, query_type)
             return resp
         raise RuntimeError(f"All providers failed. Last error: {last_error}")
 
@@ -1541,15 +1584,70 @@ class NeuralBrain:
             logger.debug(f"Judge {judge_id} failed: {e}")
             return None
 
-    async def complete_stream(self, req: CompletionRequest) -> AsyncGenerator[str, None]:
+    async def complete_stream(self, req: CompletionRequest,
+                              result: Optional[StreamResult] = None,
+                              preferred: Optional[List[str]] = None) -> AsyncGenerator[str, None]:
+        """Stream text chunks, with the same routing, failover, rate limits,
+        usage tracking and learning as complete().
+
+        Failover happens only before the first chunk: once text has reached the
+        caller, switching models would splice two answers together, so a
+        mid-stream failure is raised instead. Pass ``result`` to learn which
+        model answered and what it cost. Streams are not cached.
+        """
         req.stream = True
-        model_id = req.model or "ollama/qwen3:8b"
-        model = self.models.get(model_id)
-        if not model:
-            candidates = self.router.select_model(req)
-            model = candidates[0] if candidates else list(self.models.values())[0]
-        async for chunk in self._stream_provider(model, req):
-            yield chunk
+        self._apply_preset(req)
+        query_type = getattr(req, '_query_type', '') or 'general'
+        result = result if result is not None else StreamResult()
+
+        candidates, pinned = self._candidates(req, preferred)
+        last_error = None
+        for model in candidates:
+            refused = self._admit(model, pinned)
+            if refused:
+                if "rate limit" in refused:
+                    last_error = RuntimeError(refused)
+                continue
+
+            result.model, result.provider = model.id, model.provider.value
+            result.request_id = req.request_id or uuid.uuid4().hex[:16]
+            result.usage, result.finish_reason = {}, "stop"
+            result.models_tried.append(model.id)
+            start = time.time()
+            parts: List[str] = []
+            try:
+                async for chunk in self._stream_provider(model, req, result):
+                    if not chunk:
+                        continue
+                    if not parts:
+                        result.ttft_ms = (time.time() - start) * 1000
+                    parts.append(chunk)
+                    yield chunk
+                if not parts:
+                    raise RuntimeError("empty response")
+            except Exception as e:
+                self._record_failure(req, model, query_type, e)
+                if parts:
+                    raise  # the caller already has part of this model's answer
+                last_error = e
+                continue
+
+            usage = dict(result.usage)
+            usage.setdefault("prompt_tokens", 0)
+            usage.setdefault("completion_tokens", 0)
+            usage["total_tokens"] = usage.get("total_tokens") or (
+                usage["prompt_tokens"] + usage["completion_tokens"])
+            result.usage = usage
+            result.latency_ms = (time.time() - start) * 1000
+            result.cost = self._calculate_cost(model, usage)
+            self._record_success(req, model, CompletionResponse(
+                id=result.request_id, content="".join(parts), model=model.id,
+                provider=model.provider.value, usage=usage, cost=result.cost,
+                latency_ms=result.latency_ms, finish_reason=result.finish_reason,
+                request_id=result.request_id,
+            ), query_type)
+            return
+        raise RuntimeError(f"All providers failed. Last error: {last_error}")
 
     async def embed(self, req: EmbeddingRequest) -> EmbeddingResponse:
         import aiohttp
@@ -1735,29 +1833,65 @@ class NeuralBrain:
             usage=data.get("usage", {}), finish_reason=choice.get("finish_reason", "stop"),
         )
 
-    async def _stream_provider(self, model: ModelConfig, req: CompletionRequest) -> AsyncGenerator[str, None]:
+    # Providers known to accept OpenAI's stream_options.include_usage. Others
+    # are not sent the field (some reject unknown fields); usage is still read
+    # if they volunteer it.
+    _STREAM_USAGE_PROVIDERS = (ProviderType.OPENAI, ProviderType.GROQ, ProviderType.OPENROUTER,
+                               ProviderType.DEEPSEEK, ProviderType.TOGETHER, ProviderType.XAI)
+
+    @staticmethod
+    async def _raise_for_stream_status(resp, label: str):
+        if resp.status != 200:
+            body = (await resp.text())[:300]
+            raise RuntimeError(f"{label} error {resp.status}: {body}")
+
+    async def _stream_provider(self, model: ModelConfig, req: CompletionRequest,
+                               meta: Optional[StreamResult] = None) -> AsyncGenerator[str, None]:
+        """Yield text chunks from one provider. Raises on HTTP or provider
+        errors (they used to end the stream silently, looking like an empty
+        answer). Token usage and finish reason are written to ``meta``."""
         import aiohttp
+        meta = meta if meta is not None else StreamResult()
+
         if model.provider == ProviderType.ANTHROPIC:
             provider = self.providers.get(ProviderType.ANTHROPIC)
             key = provider.api_key if provider else os.getenv("ANTHROPIC_API_KEY", "")
+            base = (provider.base_url if provider and provider.base_url
+                    else "https://api.anthropic.com").rstrip("/")
             body = {"model": model.id, "max_tokens": req.max_tokens,
                     "temperature": req.temperature, "messages": req.messages, "stream": True}
             if req.system: body["system"] = req.system
+            if req.stop: body["stop_sequences"] = req.stop
             session = await self._get_session("anthropic")
             async with session.post(
-                "https://api.anthropic.com/v1/messages",
+                f"{base}/v1/messages",
                 headers={"x-api-key": key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
                 json=body,
             ) as resp:
+                await self._raise_for_stream_status(resp, "Anthropic")
                 async for line in resp.content:
                     text = line.decode("utf-8").strip()
-                    if text.startswith("data: "):
-                        try:
-                            event = json.loads(text[6:])
-                            if event.get("type") == "content_block_delta":
-                                yield event["delta"].get("text", "")
-                        except json.JSONDecodeError:
-                            pass
+                    if not text.startswith("data: "):
+                        continue
+                    try:
+                        event = json.loads(text[6:])
+                    except json.JSONDecodeError:
+                        continue
+                    etype = event.get("type")
+                    if etype == "content_block_delta":
+                        yield event.get("delta", {}).get("text", "")
+                    elif etype == "message_start":
+                        u = event.get("message", {}).get("usage", {})
+                        meta.usage["prompt_tokens"] = u.get("input_tokens", 0)
+                    elif etype == "message_delta":
+                        u = event.get("usage", {})
+                        if "output_tokens" in u:
+                            meta.usage["completion_tokens"] = u["output_tokens"]
+                        stop = event.get("delta", {}).get("stop_reason")
+                        if stop:
+                            meta.finish_reason = "length" if stop == "max_tokens" else stop
+                    elif etype == "error":
+                        raise RuntimeError(f"Anthropic stream error: {event.get('error', {}).get('message', event)}")
 
         elif model.provider == ProviderType.OLLAMA:
             # Native Ollama streaming — faster than OpenAI-compatible format
@@ -1773,19 +1907,34 @@ class NeuralBrain:
             session = await self._get_session("ollama")
             async with session.post(f"{endpoint}/api/chat", json=body,
                                     timeout=aiohttp.ClientTimeout(total=300)) as resp:
+                await self._raise_for_stream_status(resp, "Ollama")
                 async for line in resp.content:
                     text = line.decode("utf-8").strip()
                     if not text:
                         continue
                     try:
                         chunk = json.loads(text)
-                        content = chunk.get("message", {}).get("content", "")
-                        if content:
-                            yield content
-                        if chunk.get("done", False):
-                            break
                     except json.JSONDecodeError:
-                        pass
+                        continue
+                    if chunk.get("error"):
+                        raise RuntimeError(f"Ollama stream error: {chunk['error']}")
+                    content = chunk.get("message", {}).get("content", "")
+                    if content:
+                        yield content
+                    if chunk.get("done", False):
+                        meta.usage["prompt_tokens"] = chunk.get("prompt_eval_count", 0)
+                        meta.usage["completion_tokens"] = chunk.get("eval_count", 0)
+                        meta.finish_reason = chunk.get("done_reason") or "stop"
+                        break
+
+        elif model.provider == ProviderType.GOOGLE:
+            # Gemini has its own streaming protocol, which this gateway does not
+            # speak yet (the OpenAI-style call below used a wrong URL and never
+            # worked). Answer in one piece rather than fail.
+            full = await self._call_google(model, req)
+            meta.usage.update(full.usage)
+            meta.finish_reason = full.finish_reason
+            yield full.content
 
         else:
             provider = self.providers.get(model.provider)
@@ -1797,19 +1946,39 @@ class NeuralBrain:
             model_id = model.id.split("/")[-1] if "/" in model.id else model.id
             body = {"model": model_id, "messages": messages, "temperature": req.temperature,
                     "max_tokens": req.max_tokens, "stream": True}
+            if model.provider in self._STREAM_USAGE_PROVIDERS:
+                body["stream_options"] = {"include_usage": True}
             headers = {"Content-Type": "application/json"}
             if key: headers["Authorization"] = f"Bearer {key}"
+            if provider and provider.headers: headers.update(provider.headers)
             session = await self._get_session(model.provider.value)
             async with session.post(f"{base_url}/chat/completions", headers=headers, json=body) as resp:
+                await self._raise_for_stream_status(resp, model.provider.value)
                 async for line in resp.content:
                     text = line.decode("utf-8").strip()
-                    if text.startswith("data: ") and text != "data: [DONE]":
-                        try:
-                            chunk = json.loads(text[6:])
-                            delta = chunk["choices"][0].get("delta", {}).get("content", "")
-                            if delta: yield delta
-                        except (json.JSONDecodeError, KeyError, IndexError):
-                            pass
+                    if not text.startswith("data: ") or text == "data: [DONE]":
+                        continue
+                    try:
+                        chunk = json.loads(text[6:])
+                    except json.JSONDecodeError:
+                        continue
+                    if chunk.get("error"):
+                        err = chunk["error"]
+                        raise RuntimeError(f"{model.provider.value} stream error: "
+                                           f"{err.get('message', err) if isinstance(err, dict) else err}")
+                    if chunk.get("usage"):
+                        u = chunk["usage"]
+                        meta.usage.update({k: u[k] for k in
+                                           ("prompt_tokens", "completion_tokens", "total_tokens")
+                                           if isinstance(u.get(k), int)})
+                    choices = chunk.get("choices") or []
+                    if not choices:
+                        continue
+                    if choices[0].get("finish_reason"):
+                        meta.finish_reason = choices[0]["finish_reason"]
+                    delta = (choices[0].get("delta") or {}).get("content", "")
+                    if delta:
+                        yield delta
 
     @staticmethod
     def _ollama_endpoint(model: ModelConfig) -> str:

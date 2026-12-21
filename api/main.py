@@ -11,6 +11,7 @@ v4.0 FEATURES:
 """
 import os
 import json
+import time
 import asyncio
 import logging
 from datetime import datetime
@@ -39,9 +40,9 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.brain import (
     NeuralBrain, CompletionRequest, CompletionResponse, EmbeddingRequest,
-    ProviderType, ModelCapability, RoutingStrategy, brain
+    ProviderType, ModelCapability, RoutingStrategy, StreamResult, brain
 )
-from core.ensemble import EnsembleEngine
+from core.ensemble import EnsembleEngine, STREAMABLE_MODES
 from api import security
 
 logger = logging.getLogger("neural-brain.api")
@@ -261,27 +262,18 @@ async def chat_completions(request: Request, body: ChatRequest):
         else:
             mode = "smart"
 
-        # Handle streaming for ensemble (OpenClaw sends stream=true by default)
+        # Streaming (OpenClaw sends stream=true by default). Single-model modes
+        # stream token by token; consensus and chain must finish before replying.
         if body.stream:
-            async def _ensemble_stream():
-                try:
-                    result = await ensemble.complete(
-                        messages=body.messages, system=body.system,
-                        temperature=body.temperature, max_tokens=body.max_tokens,
-                        mode=mode,
-                    )
-                    logger.warning(f"[ENSEMBLE STREAM] model={result.model_used} type={result.query_type} len={len(result.content)} latency={result.latency_ms:.0f}ms")
-                    # Send content as a single SSE chunk
-                    data = json.dumps({"choices": [{"delta": {"role": "assistant", "content": result.content}}]})
-                    yield f"data: {data}\n\n"
-                    yield "data: [DONE]\n\n"
-                except Exception as e:
-                    logger.error(f"[ENSEMBLE STREAM ERROR] {e}")
-                    yield f"data: {json.dumps({'error': str(e)})}\n\n"
-            return StreamingResponse(
-                _ensemble_stream(), media_type="text/event-stream",
-                headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-            )
+            if mode in STREAMABLE_MODES:
+                result = StreamResult()
+                chunks = ensemble.stream(
+                    messages=body.messages, system=body.system,
+                    temperature=body.temperature, max_tokens=body.max_tokens,
+                    mode=mode, result=result,
+                )
+                return _sse(_stream_events(chunks, result, provider="ensemble"))
+            return _sse(_buffered_ensemble_events(body, mode))
 
         try:
             result = await ensemble.complete(
@@ -289,7 +281,7 @@ async def chat_completions(request: Request, body: ChatRequest):
                 temperature=body.temperature, max_tokens=body.max_tokens,
                 mode=mode,
             )
-            logger.warning(f"[ENSEMBLE RESULT] model={result.model_used} type={result.query_type} len={len(result.content)} latency={result.latency_ms:.0f}ms")
+            logger.info(f"[ENSEMBLE RESULT] model={result.model_used} type={result.query_type} len={len(result.content)} latency={result.latency_ms:.0f}ms")
             return {
                 "id": f"ensemble-{id(result)}", "object": "chat.completion",
                 "model": result.model_used,
@@ -299,8 +291,8 @@ async def chat_completions(request: Request, body: ChatRequest):
                     "message": {"role": "assistant", "content": result.content},
                     "finish_reason": "stop",
                 }],
-                "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
-                "cost_usd": 0.0,
+                "usage": result.usage,
+                "cost_usd": result.cost,
                 "latency_ms": round(result.latency_ms, 1),
                 "cached": False,
                 "ensemble_info": {
@@ -330,10 +322,8 @@ async def chat_completions(request: Request, body: ChatRequest):
     req.max_cost_per_request = body.max_cost_per_request
 
     if body.stream:
-        return StreamingResponse(
-            _stream_response(req), media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-        )
+        result = StreamResult()
+        return _sse(_stream_events(brain.complete_stream(req, result=result), result))
     try:
         resp = await brain.complete(req)
         return {
@@ -350,14 +340,81 @@ async def chat_completions(request: Request, body: ChatRequest):
         raise HTTPException(500, f"Completion failed: {str(e)}")
 
 
-async def _stream_response(req: CompletionRequest):
+def _sse(events):
+    return StreamingResponse(
+        events, media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+def _event(payload: Dict) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def _error_events(e: Exception):
+    yield _event({"error": {"message": str(e), "type": "upstream_error"}})
+    yield "data: [DONE]\n\n"
+
+
+async def _stream_events(chunks, result: StreamResult, provider: str = ""):
+    """OpenAI-style chat.completion.chunk events: content deltas, a final chunk
+    with finish_reason, then one usage chunk (tokens, cost, request_id)."""
+    created = int(time.time())
+
+    def chunk_event(delta: Dict, finish_reason=None) -> str:
+        return _event({
+            "id": f"chatcmpl-{result.request_id}", "object": "chat.completion.chunk",
+            "created": created, "model": result.model,
+            "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason}],
+        })
+
     try:
-        async for chunk in brain.complete_stream(req):
-            data = json.dumps({"choices": [{"delta": {"content": chunk}}]})
-            yield f"data: {data}\n\n"
+        first = True
+        async for text in chunks:
+            delta = {"content": text}
+            if first:
+                delta["role"] = "assistant"
+                first = False
+            yield chunk_event(delta)
+        yield chunk_event({}, finish_reason=result.finish_reason or "stop")
+        yield _event({
+            "id": f"chatcmpl-{result.request_id}", "object": "chat.completion.chunk",
+            "created": created, "model": result.model, "choices": [],
+            "usage": result.usage, "provider": provider or result.provider,
+            "cost_usd": result.cost, "latency_ms": round(result.latency_ms, 1),
+            "ttft_ms": round(result.ttft_ms, 1),
+            # Send this back to /api/v1/learning/feedback to rate the answer.
+            "request_id": result.request_id,
+        })
         yield "data: [DONE]\n\n"
     except Exception as e:
-        yield f"data: {json.dumps({'error': str(e)})}\n\n"
+        logger.error(f"[STREAM ERROR] {e}")
+        for ev in _error_events(e):
+            yield ev
+
+
+async def _buffered_ensemble_events(body, mode: str):
+    """consensus / chain: several models must finish before there is an answer,
+    so the reply arrives as one chunk - with real usage attached."""
+    try:
+        r = await ensemble.complete(
+            messages=body.messages, system=body.system,
+            temperature=body.temperature, max_tokens=body.max_tokens, mode=mode,
+        )
+    except Exception as e:
+        logger.error(f"[ENSEMBLE STREAM ERROR] {e}")
+        for ev in _error_events(e):
+            yield ev
+        return
+    logger.info(f"[ENSEMBLE STREAM] model={r.model_used} type={r.query_type} len={len(r.content)} latency={r.latency_ms:.0f}ms")
+    base = {"id": f"ensemble-{id(r)}", "object": "chat.completion.chunk",
+            "created": int(time.time()), "model": r.model_used}
+    yield _event({**base, "choices": [{"index": 0, "finish_reason": None,
+                                       "delta": {"role": "assistant", "content": r.content}}]})
+    yield _event({**base, "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}]})
+    yield _event({**base, "choices": [], "usage": r.usage, "provider": "ensemble",
+                  "cost_usd": r.cost, "latency_ms": round(r.latency_ms, 1)})
+    yield "data: [DONE]\n\n"
 
 
 # ═══ Ensemble-Specific Endpoints ═══
@@ -771,9 +828,19 @@ async def websocket_chat(ws: WebSocket):
                     temperature=data.get("temperature", 0.7),
                     max_tokens=data.get("max_tokens", 4096), stream=True,
                 )
-                async for chunk in brain.complete_stream(req):
-                    await ws.send_text(json.dumps({"type": "chunk", "content": chunk}))
-                await ws.send_text(json.dumps({"type": "done"}))
+                result = StreamResult()
+                try:
+                    async for chunk in brain.complete_stream(req, result=result):
+                        await ws.send_text(json.dumps({"type": "chunk", "content": chunk}))
+                except WebSocketDisconnect:
+                    raise
+                except Exception as e:
+                    await ws.send_text(json.dumps({"type": "error", "message": str(e)}))
+                    continue
+                await ws.send_text(json.dumps({
+                    "type": "done", "model": result.model, "usage": result.usage,
+                    "cost_usd": result.cost, "request_id": result.request_id,
+                    "finish_reason": result.finish_reason}))
             elif data.get("type") == "ping":
                 await ws.send_text(json.dumps({"type": "pong"}))
     except WebSocketDisconnect:
