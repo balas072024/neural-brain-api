@@ -342,6 +342,15 @@ curl http://localhost:8200/api/v1/audio/speech -H "Content-Type: application/jso
 
 `GET /api/v1/audio/capabilities` lists what is configured. Conversations on the screen are kept in memory only and are gone when the page reloads.
 
+## Thinking models
+
+Models such as qwen3 and deepseek-r1 "think" before they answer, which costs time and tokens.
+
+- Send `"think": false` (or OpenAI's `"reasoning_effort": "none"`) to get the answer directly. On a simple question this took qwen3:14b from about 2.5 s to 0.3 s.
+- Leave it out and the model decides. If it then spends its whole `max_tokens` budget on thinking and never reaches the answer, the gateway asks once more with thinking off instead of returning nothing.
+- When a model did think, its reasoning comes back as `reasoning_content` on the message.
+- Voice mode always sends `think: false`, so replies start at once.
+
 ## Checking a running gateway
 
 ```bash

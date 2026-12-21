@@ -54,7 +54,7 @@ class PromptCache:
             "system": req.system, "temperature": req.temperature,
             "max_tokens": req.max_tokens, "top_p": req.top_p, "stop": req.stop,
             "tools": req.tools, "tool_choice": req.tool_choice,
-            "response_format": req.response_format, "product": req.product,
+            "response_format": req.response_format, "think": req.think, "product": req.product,
             "routing_strategy": getattr(strategy, "value", strategy),
             "required_capabilities": sorted(getattr(c, "value", str(c))
                                             for c in req.required_capabilities),

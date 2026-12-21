@@ -39,7 +39,7 @@ import hashlib
 import logging
 from enum import Enum
 from datetime import datetime, timedelta
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, field, asdict, replace
 from typing import Dict, List, Optional, Any, AsyncGenerator, Union
 from collections import defaultdict, OrderedDict
 
@@ -369,6 +369,10 @@ class NeuralBrain:
                 continue
             try:
                 resp = await self._call_provider(model, req)
+                if not (resp.content or "").strip() and not resp.tool_calls:
+                    # Same rule as streaming: an answer with nothing in it is a
+                    # failed attempt, and the next model gets a turn.
+                    raise RuntimeError("empty response")
             except Exception as e:
                 last_error = e
                 self._record_failure(req, model, query_type, e)
@@ -427,6 +431,7 @@ class NeuralBrain:
                 messages=[{"role": "user",
                            "content": quality_signals.build_judge_prompt(question, answer)}],
                 model=judge_id, temperature=0, max_tokens=8,
+                think=False,     # a one-digit verdict; thinking would eat the 8 tokens
             )
             # Direct provider call: no fallback, no cache, no learning, no recursion.
             verdict = await self._call_provider(self.models[judge_id], judge_req)
@@ -701,6 +706,8 @@ class NeuralBrain:
                 "stream": stream, "keep_alive": "5m", "options": options}
         tools = tool_format.normalize_tools(req.tools)
         if tools: body["tools"] = tools
+        if req.think is not None and "think" not in self._param_quirks.get(model.id, ()):
+            body["think"] = req.think
         fmt = req.response_format or {}
         if fmt.get("type") == "json_object":
             body["format"] = "json"
@@ -802,22 +809,36 @@ class NeuralBrain:
         import aiohttp
         if model.provider != ProviderType.OLLAMA:
             return await self._call_openai_compatible(model, req)
-        url, body = self._ollama_request(model, req, stream=False)
         session = await self._get_session("ollama")
-        resp = await session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=120))
-        data = await resp.json()
+        for _attempt in range(2):
+            url, body = self._ollama_request(model, req, stream=False)
+            resp = await session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=120))
+            data = await resp.json()
+            if resp.status == 400 and "think" in body and "think" in str(data.get("error", "")).lower():
+                self._param_quirks[model.id].add("think")     # this model or Ollama has no such switch
+                continue
+            break
         if resp.status != 200 or "error" in data:
             raise RuntimeError(f"Ollama error {resp.status}: {data.get('error', data)}")
         message = data.get("message", {})
+        content = message.get("content", "") or ""
+        thinking = message.get("thinking", "") or ""
         tool_calls = tool_format.from_ollama_calls(message.get("tool_calls"))
+        usage = {"prompt_tokens": data.get("prompt_eval_count", 0),
+                 "completion_tokens": data.get("eval_count", 0),
+                 "total_tokens": data.get("prompt_eval_count", 0) + data.get("eval_count", 0)}
+        if not content.strip() and not tool_calls and thinking and req.think is None:
+            # A thinking model spent its whole token budget on thinking and never
+            # reached the answer. Ask again with thinking off rather than return nothing.
+            logger.info(f"{model.id} used its budget on thinking; retrying with thinking off")
+            direct = await self._call_local(model, replace(req, think=False))
+            for k in usage:                                    # both attempts were real work
+                direct.usage[k] = direct.usage.get(k, 0) + usage[k]
+            return direct
         return CompletionResponse(
-            id="", content=message.get("content", "") or "",
-            model=model.id, provider="ollama",
-            usage={"prompt_tokens": data.get("prompt_eval_count", 0),
-                   "completion_tokens": data.get("eval_count", 0),
-                   "total_tokens": data.get("prompt_eval_count", 0) + data.get("eval_count", 0)},
+            id="", content=content, model=model.id, provider="ollama", usage=usage,
             finish_reason="tool_calls" if tool_calls else (data.get("done_reason") or "stop"),
-            tool_calls=tool_calls,
+            tool_calls=tool_calls, reasoning=thinking,
         )
 
     async def _call_openai_compatible(self, model: ModelConfig, req: CompletionRequest) -> CompletionResponse:
@@ -925,7 +946,16 @@ class NeuralBrain:
             # Native Ollama streaming — faster than OpenAI-compatible format
             url, body = self._ollama_request(model, req, stream=True)
             session = await self._get_session("ollama")
+            answered, thought = False, False
             async with session.post(url, json=body, timeout=aiohttp.ClientTimeout(total=300)) as resp:
+                if resp.status == 400 and "think" in body:
+                    text = await resp.text()
+                    if "think" in text.lower():
+                        self._param_quirks[model.id].add("think")
+                        async for item in self._stream_provider(model, req, meta):
+                            yield item
+                        return
+                    raise RuntimeError(f"Ollama error 400: {text[:300]}")
                 await self._raise_for_stream_status(resp, "Ollama")
                 n_calls = 0
                 async for line in resp.content:
@@ -939,19 +969,32 @@ class NeuralBrain:
                     if chunk.get("error"):
                         raise RuntimeError(f"Ollama stream error: {chunk['error']}")
                     message = chunk.get("message", {})
+                    if message.get("thinking"):
+                        thought = True
                     if message.get("content"):
+                        answered = True
                         yield message["content"]
                     if message.get("tool_calls"):      # Ollama sends each call whole
                         calls = tool_format.from_ollama_calls(message["tool_calls"])
                         for c in calls:
                             c["index"] = n_calls
                             n_calls += 1
+                        answered = True
                         yield {"tool_calls": calls}
                     if chunk.get("done", False):
                         meta.usage["prompt_tokens"] = chunk.get("prompt_eval_count", 0)
                         meta.usage["completion_tokens"] = chunk.get("eval_count", 0)
                         meta.finish_reason = chunk.get("done_reason") or "stop"
                         break
+            if not answered and thought and req.think is None:
+                # The budget went on thinking (see _call_local). Nothing has been sent
+                # to the caller yet, so ask again with thinking off and stream that.
+                logger.info(f"{model.id} used its budget on thinking; retrying with thinking off")
+                spent = dict(meta.usage)
+                async for item in self._stream_provider(model, replace(req, think=False), meta):
+                    yield item
+                for k, v in spent.items():
+                    meta.usage[k] = meta.usage.get(k, 0) + v
 
         elif model.provider == ProviderType.GOOGLE:
             url, headers, body = self._google_request(model, req, stream=True)

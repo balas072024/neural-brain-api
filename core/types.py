@@ -110,6 +110,9 @@ class CompletionRequest:
     tools: List[Dict] = field(default_factory=list)
     tool_choice: Any = "auto"   # "auto" | "none" | "required" | {"type": "function", ...}
     response_format: Optional[Dict] = None
+    # Reasoning ("thinking") for models that have it. None = the model's own default,
+    # False = answer directly (much faster), True = think first.
+    think: Optional[bool] = None
     routing_strategy: RoutingStrategy = RoutingStrategy.LOCAL_FIRST
     required_capabilities: List[ModelCapability] = field(default_factory=list)
     max_cost_per_request: float = 0.0
@@ -132,6 +135,7 @@ class CompletionResponse:
     tool_calls: List[Dict] = field(default_factory=list)
     cached: bool = False
     request_id: str = ""
+    reasoning: str = ""        # the model's thinking, when it produced any
     created_at: str = field(default_factory=lambda: datetime.utcnow().isoformat())
 
 

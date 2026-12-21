@@ -19,10 +19,18 @@ async def test_fast_long_answer_no_longer_scores_as_high_quality(brain):
     assert perf(brain, "test/alpha").ema_quality == 0.5   # neutral: no evidence
 
 
-async def test_empty_answer_is_recorded_as_bad_quality(brain):
-    brain.fake.set("test/alpha", content="")
-    await brain.complete(CompletionRequest(messages=MSG, model="test/alpha"))
-    assert perf(brain, "test/alpha").ema_quality == 0.0
+async def test_an_empty_answer_is_a_failed_attempt_and_the_next_model_answers(brain):
+    """Streaming already worked this way; the buffered path returned the empty answer."""
+    brain.fake.set("test/alpha", content="  ")
+    resp = await brain.complete(CompletionRequest(messages=MSG, model="test/alpha"))
+    assert resp.model == "test/beta" and resp.content.strip()
+    assert perf(brain, "test/alpha").failures == 1
+
+
+async def test_only_empty_answers_everywhere_is_an_error(brain):
+    brain.fake.set("test/alpha", content=""); brain.fake.set("test/beta", content="")
+    with pytest.raises(RuntimeError, match="empty response"):
+        await brain.complete(CompletionRequest(messages=MSG))
 
 
 async def test_explicit_model_requests_are_learned_from_and_counted(brain):
