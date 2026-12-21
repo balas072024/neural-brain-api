@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<title>Neural Brain</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2327323A'/%3E%3Cg fill='none' stroke='%23F2EFE6' stroke-width='1.6'%3E%3Ccircle cx='16' cy='9' r='5'/%3E%3Ccircle cx='9' cy='16' r='5'/%3E%3Ccircle cx='23' cy='16' r='5'/%3E%3Ccircle cx='16' cy='23' r='5'/%3E%3C/g%3E%3Ccircle cx='16' cy='16' r='1.8' fill='%23E3A72F'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<a class="skip" href="#composer-input">Skip to message box</a>
+
+<header class="bar">
+  <h1 class="mark"><canvas id="mark-kolam" width="56" height="56" aria-hidden="true"></canvas><span>Neural Brain</span></h1>
+  <label class="picker">
+    <span class="visually-hidden">Model</span>
+    <select id="model"></select>
+  </label>
+  <div class="modes" role="tablist" aria-label="Mode">
+    <button id="tab-chat" role="tab" aria-selected="true" aria-controls="chat">Chat</button>
+    <button id="tab-voice" role="tab" aria-selected="false" aria-controls="voice">Voice</button>
+  </div>
+  <button id="new-chat" class="quiet" title="Start a new conversation">New chat</button>
+  <button id="open-settings" class="quiet" aria-haspopup="dialog">Settings</button>
+</header>
+
+<main id="chat" role="tabpanel" aria-labelledby="tab-chat">
+  <div id="thread" class="thread" aria-live="polite">
+    <section id="empty" class="empty">
+      <canvas id="empty-kolam" width="320" height="320" aria-hidden="true"></canvas>
+      <p id="empty-line" class="lede">Ask a question, or switch to Voice and say it.</p>
+      <p id="empty-detail" class="detail"></p>
+    </section>
+  </div>
+  <form id="composer" class="composer">
+    <textarea id="composer-input" rows="1" placeholder="Write a message" aria-label="Message"></textarea>
+    <button id="send" type="submit">Send</button>
+    <button id="stop" type="button" hidden>Stop</button>
+  </form>
+</main>
+
+<main id="voice" role="tabpanel" aria-labelledby="tab-voice" hidden>
+  <div class="stage">
+    <button id="kolam-button" class="kolam-button" aria-label="Start talking">
+      <canvas id="voice-kolam" width="640" height="640" aria-hidden="true"></canvas>
+    </button>
+    <p id="voice-state" class="state" aria-live="polite">Tap the kolam and speak</p>
+    <p id="voice-heard" class="heard"></p>
+    <p id="voice-reply" class="reply"></p>
+    <p id="voice-note" class="detail"></p>
+  </div>
+  <div class="voice-controls">
+    <label class="check"><input type="checkbox" id="handsfree"> Keep listening after each reply</label>
+    <button id="end-voice" class="quiet" type="button">Stop voice</button>
+  </div>
+</main>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <form method="dialog" class="sheet">
+    <h2 id="settings-title">Settings</h2>
+
+    <label for="key">Access key</label>
+    <input id="key" type="password" autocomplete="off" spellcheck="false" placeholder="Not needed on this computer">
+    <p class="hint">Needed when you open Neural Brain from another device. It is the key set as NEURAL_BRAIN_API_KEYS on the gateway, and it is kept in this browser only.</p>
+
+    <label for="system">Instructions for every reply</label>
+    <textarea id="system" rows="3" placeholder="For example: answer briefly, in Tamil when I write in Tamil."></textarea>
+
+    <label for="lang">Spoken language</label>
+    <select id="lang">
+      <option value="">Work it out from what is said</option>
+      <option value="ta">Tamil</option>
+      <option value="en">English</option>
+      <option value="hi">Hindi</option>
+      <option value="ml">Malayalam</option>
+      <option value="ar">Arabic</option>
+    </select>
+
+    <label for="voice-name">Voice</label>
+    <input id="voice-name" type="text" autocomplete="off" placeholder="Leave empty for the default voice">
+    <p class="hint" id="voice-hint"></p>
+
+    <label class="check"><input type="checkbox" id="speak-chat"> Read chat replies aloud too</label>
+
+    <div class="sheet-actions">
+      <button value="cancel" class="quiet" formnovalidate>Cancel</button>
+      <button id="save-settings" value="save">Save settings</button>
+    </div>
+  </form>
+</dialog>
+
+<audio id="player" hidden></audio>
+<script src="/static/app.js" defer></script>
+</body>
+</html>

@@ -38,7 +38,10 @@ from typing import List, Optional
 
 from starlette.requests import HTTPConnection
 
-PUBLIC_PATHS = {"/health"}
+PUBLIC_PATHS = {"/health", "/", "/favicon.ico"}
+# The chat screen's own files (HTML, CSS, JS). They hold no data and no secrets:
+# every call the screen makes goes through the rules below like any other client.
+PUBLIC_PREFIXES = ("/static/",)
 
 # Non-GET routes a normal client key may call.
 CLIENT_WRITE_PATHS = {
@@ -46,6 +49,8 @@ CLIENT_WRITE_PATHS = {
     "/api/v1/ensemble",
     "/api/v1/embeddings",
     "/api/v1/learning/feedback",
+    "/api/v1/audio/transcriptions",
+    "/api/v1/audio/speech",
 }
 
 # Headers a reverse proxy or tunnel adds. Their presence means the TCP peer
@@ -141,7 +146,9 @@ def is_direct_loopback(conn: HTTPConnection) -> bool:
 
 def required_role(method: str, path: str) -> Optional[str]:
     """None = public, otherwise 'client' or 'admin'."""
-    if method == "OPTIONS" or path in PUBLIC_PATHS:
+    if method == "OPTIONS":
+        return None
+    if method in ("GET", "HEAD") and (path in PUBLIC_PATHS or path.startswith(PUBLIC_PREFIXES)):
         return None
     if method in ("GET", "HEAD") or path in CLIENT_WRITE_PATHS:
         return "client"

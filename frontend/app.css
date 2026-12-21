@@ -1,0 +1,181 @@
+/* Neural Brain
+   A kolam is drawn at the threshold of a Tamil home: dots laid out first,
+   then one line carried around them. Requests here do the same thing - laid
+   out, then routed. The palette is that threshold: wet granite, rice flour,
+   turmeric, kumkum. */
+
+:root {
+  --stone: #27323A;         /* wet granite: the page */
+  --stone-deep: #1C252B;    /* shadowed stone: bars, wells */
+  --stone-rise: #33414A;    /* dry stone: what you typed */
+  --rice: #F2EFE6;          /* rice flour: text, the kolam line */
+  --rice-dim: #A9B4B8;      /* dust: secondary text */
+  --turmeric: #E3A72F;      /* the one action colour */
+  --kumkum: #E0584E;        /* recording, stop, errors */
+  --leaf: #7DB399;          /* confirmed, on this machine */
+  --hair: rgba(242, 239, 230, 0.14);
+
+  --text: "Avenir Next", Avenir, "Segoe UI Variable Text", "Segoe UI", "Noto Sans",
+          "Noto Sans Tamil", "Tamil Sangam MN", Latha, system-ui, sans-serif;
+  --code: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+
+  --measure: 42rem;         /* about 68 characters of body text; rem so every row shares one edge */
+  --gutter: clamp(0.9rem, 4vw, 2rem);
+  --step--1: 0.84rem;
+  --step-0: 1rem;
+  --step-1: 1.25rem;
+  --step-2: 1.75rem;
+}
+
+* { box-sizing: border-box; }
+
+html { font-size: 106.25%; }
+
+body {
+  margin: 0;
+  min-height: 100dvh;
+  display: grid;
+  grid-template-rows: auto 1fr;
+  background: var(--stone);
+  color: var(--rice);
+  font: 400 var(--step-0)/1.55 var(--text);
+  -webkit-font-smoothing: antialiased;
+}
+
+[hidden] { display: none !important; }
+
+.visually-hidden, .skip:not(:focus) {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip-path: inset(50%); white-space: nowrap;
+}
+.skip:focus { position: fixed; top: 0.5rem; left: 0.5rem; z-index: 9; padding: 0.5rem 0.75rem;
+  background: var(--turmeric); color: var(--stone-deep); }
+
+:focus-visible { outline: 2px solid var(--turmeric); outline-offset: 2px; }
+
+/* ── controls ── */
+
+button, select, input, textarea { font: inherit; color: inherit; }
+
+button {
+  border: 0; border-radius: 3px; padding: 0.5rem 0.95rem; cursor: pointer;
+  background: var(--turmeric); color: var(--stone-deep); font-weight: 600;
+}
+button:disabled { opacity: 0.45; cursor: default; }
+button.quiet { background: transparent; color: var(--rice-dim); font-weight: 500; padding-inline: 0.6rem; }
+button.quiet:hover { color: var(--rice); }
+
+select, input[type="text"], input[type="password"], textarea {
+  width: 100%; border: 1px solid var(--hair); border-radius: 3px;
+  background: var(--stone-deep); padding: 0.5rem 0.65rem;
+}
+select { appearance: none; padding-right: 1.8rem; text-overflow: ellipsis;
+  background-image: linear-gradient(45deg, transparent 50%, var(--rice-dim) 50%),
+                    linear-gradient(135deg, var(--rice-dim) 50%, transparent 50%);
+  background-position: calc(100% - 0.95rem) 55%, calc(100% - 0.65rem) 55%;
+  background-size: 0.3rem 0.3rem; background-repeat: no-repeat; }
+textarea { resize: none; line-height: 1.45; }
+::placeholder { color: var(--rice-dim); opacity: 0.8; }
+
+.check { display: flex; align-items: center; gap: 0.55rem; color: var(--rice-dim); cursor: pointer; }
+.check input { width: 1.05rem; height: 1.05rem; accent-color: var(--turmeric); }
+
+/* ── top bar ── */
+
+.bar {
+  display: flex; align-items: center; gap: 0.75rem; flex-wrap: wrap;
+  padding: 0.6rem clamp(0.75rem, 3vw, 1.5rem);
+  background: var(--stone-deep); border-bottom: 1px solid var(--hair);
+}
+.mark { display: flex; align-items: center; gap: 0.5rem; margin: 0 0.5rem 0 0;
+  font-size: var(--step-0); font-weight: 600; letter-spacing: 0.01em; white-space: nowrap; }
+.mark canvas { width: 28px; height: 28px; }
+.picker { flex: 1 1 12rem; max-width: 22rem; }
+.modes { display: flex; margin-left: auto; border: 1px solid var(--hair); border-radius: 3px; overflow: hidden; }
+.modes button { background: transparent; color: var(--rice-dim); border-radius: 0; font-weight: 500; }
+.modes button[aria-selected="true"] { background: var(--rice); color: var(--stone-deep); font-weight: 600; }
+
+/* ── chat ── */
+
+#chat { display: grid; grid-template-rows: 1fr auto; min-height: 0; }
+
+.thread { overflow-y: auto; padding: 1.5rem var(--gutter) 1rem; scroll-behavior: smooth; }
+.thread > * { max-width: var(--measure); margin-inline: auto; }
+
+.empty { display: grid; justify-items: start; gap: 0.35rem; padding-top: min(8vh, 4rem); }
+.empty canvas { width: min(13rem, 52vw); height: auto; margin: 0 0 1.25rem -0.75rem; }
+.lede { margin: 0; font-size: var(--step-2); line-height: 1.2; font-weight: 500; letter-spacing: -0.01em; max-width: 20ch; text-wrap: balance; }
+.detail { margin: 0.4rem 0 0; color: var(--rice-dim); font-size: var(--step--1); max-width: 52ch; }
+.detail.problem { color: var(--kumkum); }
+
+/* What you said sits on a slab of dry stone; the answer is written straight on the floor. */
+.turn-user { margin-block: 1.6rem 0.9rem; padding: 0.65rem 0.9rem; background: var(--stone-rise);
+  border-left: 2px solid var(--turmeric); white-space: pre-wrap; overflow-wrap: anywhere; }
+.turn-answer { margin-block: 0 0.4rem; overflow-wrap: anywhere; }
+.turn-answer p { margin: 0 0 0.8em; }
+.turn-answer ul, .turn-answer ol { margin: 0 0 0.8em; padding-left: 1.3em; }
+.turn-answer li { margin-bottom: 0.25em; }
+.turn-answer h3 { margin: 1.1em 0 0.4em; font-size: var(--step-1); font-weight: 600; line-height: 1.25; }
+.turn-answer code { font: 0.9em var(--code); background: var(--stone-deep); padding: 0.1em 0.35em; border-radius: 2px; }
+.turn-answer pre { margin: 0 0 0.9em; padding: 0.8rem 0.9rem; background: var(--stone-deep);
+  border: 1px solid var(--hair); border-radius: 3px; overflow-x: auto; }
+.turn-answer pre code { background: none; padding: 0; font-size: 0.86em; line-height: 1.5; }
+.turn-answer.failed { color: var(--kumkum); }
+.turn-answer.writing > :last-child::after { content: ""; display: inline-block; width: 0.5em; height: 1em;
+  margin-left: 0.15em; vertical-align: text-bottom; background: var(--turmeric); animation: blink 1s steps(2) infinite; }
+@keyframes blink { 50% { opacity: 0; } }
+
+.receipt { display: flex; flex-wrap: wrap; align-items: center; gap: 0.2rem 1.1rem;
+  color: var(--rice-dim); font-size: var(--step--1); font-variant-numeric: tabular-nums; }
+.receipt .where-local { color: var(--leaf); }
+.receipt button { background: transparent; color: var(--rice-dim); font-weight: 500; padding: 0.15rem 0.4rem; }
+.receipt button:hover, .receipt button[aria-pressed="true"] { color: var(--turmeric); }
+
+/* The message box sits on the same left and right edges as the conversation above it. */
+.composer { display: flex; gap: 0.6rem; align-items: flex-end;
+  padding-block: 0.75rem calc(0.9rem + env(safe-area-inset-bottom));
+  padding-inline: max(var(--gutter), calc((100% - var(--measure)) / 2));
+  background: var(--stone-deep); border-top: 1px solid var(--hair); }
+.composer textarea { flex: 1; max-height: 11rem; }
+#stop { background: var(--kumkum); color: var(--stone-deep); }
+
+/* ── voice ── */
+
+#voice { display: grid; grid-template-rows: 1fr auto; min-height: 0; }
+.stage { display: grid; justify-items: center; align-content: center; gap: 0.5rem;
+  padding: 1rem clamp(0.9rem, 4vw, 2rem); text-align: center; }
+.kolam-button { background: transparent; padding: 0; border-radius: 50%; line-height: 0; }
+.kolam-button canvas { width: min(20rem, 68vw, 46vh); height: auto; }
+.state { margin: 0.6rem 0 0; font-size: var(--step-2); font-weight: 500; line-height: 1.2; letter-spacing: -0.01em; }
+.heard { margin: 0.5rem 0 0; color: var(--rice-dim); max-width: 46ch; min-height: 1.5em; }
+.reply { margin: 0.2rem 0 0; max-width: 46ch; min-height: 3em; }
+.voice-controls { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 0.75rem 1.5rem;
+  padding: 0.85rem 1rem calc(1rem + env(safe-area-inset-bottom));
+  background: var(--stone-deep); border-top: 1px solid var(--hair); }
+
+/* ── settings ── */
+
+dialog { border: 1px solid var(--hair); border-radius: 4px; padding: 0; width: min(31rem, calc(100vw - 1.5rem));
+  background: var(--stone); color: var(--rice); }
+dialog::backdrop { background: rgba(18, 24, 28, 0.72); }
+.sheet { display: grid; gap: 0.35rem; padding: 1.25rem 1.4rem 1.2rem; }
+.sheet h2 { margin: 0 0 0.4rem; font-size: var(--step-1); font-weight: 600; }
+.sheet label:not(.check) { margin-top: 0.75rem; font-weight: 600; font-size: var(--step--1); }
+.sheet .check { margin-top: 0.9rem; }
+.hint { margin: 0.15rem 0 0; color: var(--rice-dim); font-size: var(--step--1); line-height: 1.45; }
+.sheet-actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 1.2rem; }
+
+@media (max-width: 34rem) {
+  /* two tidy rows: name and mode on top, model and the two commands below */
+  .bar { display: grid; grid-template-columns: 1fr auto auto; gap: 0.5rem 0.25rem; }
+  .mark { grid-column: 1; }
+  .modes { grid-column: 2 / 4; justify-self: end; }
+  .picker { grid-row: 2; grid-column: 1; max-width: none; }
+  #new-chat, #open-settings { grid-row: 2; padding-inline: 0.5rem; }
+  .lede { font-size: 1.5rem; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thread { scroll-behavior: auto; }
+  .turn-answer.writing > :last-child::after { animation: none; }
+}

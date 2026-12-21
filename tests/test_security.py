@@ -118,11 +118,16 @@ def test_every_mutating_route_is_admin_unless_allowlisted():
                 assert role == "admin", f"{method} {route.path} is not admin-only"
 
 
-def test_only_health_is_public():
-    public = [r.path for r in app.routes
-              if "GET" in (getattr(r, "methods", None) or set())
-              and security.required_role("GET", r.path) is None]
-    assert public == ["/health"]
+def test_only_health_and_the_screen_itself_are_public():
+    public = sorted(r.path for r in app.routes
+                    if "GET" in (getattr(r, "methods", None) or set())
+                    and security.required_role("GET", r.path) is None)
+    assert public == ["/", "/health"]
+    assert security.required_role("GET", "/static/app.js") is None
+    # the screen's files are readable; nothing can be written or called through them
+    assert security.required_role("POST", "/") == "admin"
+    assert security.required_role("POST", "/static/app.js") == "admin"
+    assert security.required_role("GET", "/staticx/secret") == "client"
 
 
 # ── CORS ──

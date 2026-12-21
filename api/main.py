@@ -30,10 +30,10 @@ if os.path.exists(env_path):
                 if key and value:
                     os.environ.setdefault(key, value)
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Request
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 
 import sys
@@ -44,6 +44,7 @@ from core.brain import (
 )
 from core.ensemble import EnsembleEngine, STREAMABLE_MODES
 from api import security
+from core.audio import AudioError, MAX_AUDIO_BYTES
 
 logger = logging.getLogger("neural-brain.api")
 
@@ -518,9 +519,14 @@ async def embeddings(body: EmbedRequest):
 
 @app.get("/api/models")
 async def list_models(provider: str = None, capability: str = None,
-                      local_only: bool = False, category: str = None):
-    return brain.list_models(provider=provider, capability=capability,
-                            local_only=local_only, category=category)
+                      local_only: bool = False, category: str = None,
+                      available_only: bool = False):
+    """Each entry says whether it is `available`: its provider is configured
+    and, for Ollama, the model is installed. available_only=true keeps those."""
+    await brain._refresh_ollama_if_stale()
+    models = brain.list_models(provider=provider, capability=capability,
+                               local_only=local_only, category=category)
+    return [m for m in models if m["available"]] if available_only else models
 
 @app.get("/api/models/categories")
 async def model_categories():
@@ -859,6 +865,58 @@ async def distillation_datasets():
     }
 
 
+# ═══════════════════════════════════════════════════════════════
+#  Voice: speech-to-text and text-to-speech (OpenAI-compatible)
+# ═══════════════════════════════════════════════════════════════
+
+class SpeechRequest(BaseModel):
+    input: str
+    voice: str = ""
+    model: str = ""
+    response_format: str = "mp3"
+    speed: float = 1.0
+    language: str = ""     # "ta", "en", "ta-IN" ... empty = work it out from the text
+    backend: str = ""      # force one of: local, groq, openai, sarvam
+
+@app.get("/api/v1/audio/capabilities")
+async def audio_capabilities():
+    """Which speech backends are configured. The chat screen uses this to
+    decide between the gateway's voices and the browser's built-in ones."""
+    return brain.audio.capabilities()
+
+@app.post("/api/v1/audio/transcriptions")
+async def audio_transcriptions(file: UploadFile = File(...), model: str = Form(""),
+                               language: str = Form(""), prompt: str = Form(""),
+                               response_format: str = Form("json"), backend: str = Form("")):
+    """Speech to text. Same shape as OpenAI's endpoint, so its SDK works."""
+    data = await file.read(MAX_AUDIO_BYTES + 1)
+    try:
+        result = await brain.audio.transcribe(
+            data, filename=file.filename or "audio.webm",
+            content_type=file.content_type or "application/octet-stream",
+            language=language, model=model, prompt=prompt, backend=backend)
+    except AudioError as e:
+        raise HTTPException(400 if "configured" in str(e) or "empty" in str(e)
+                            or "larger" in str(e) else 502, str(e)) from e
+    if response_format == "text":
+        return Response(result["text"], media_type="text/plain; charset=utf-8")
+    return result
+
+@app.post("/api/v1/audio/speech")
+async def audio_speech(body: SpeechRequest):
+    """Text to speech. Returns the audio itself."""
+    try:
+        result = await brain.audio.speak(
+            body.input, voice=body.voice, model=body.model, fmt=body.response_format,
+            language=body.language, speed=body.speed, backend=body.backend)
+    except AudioError as e:
+        raise HTTPException(400 if "configured" in str(e) or "no text" in str(e)
+                            or "longer" in str(e) else 502, str(e)) from e
+    return Response(result["audio"], media_type=result["content_type"], headers={
+        "X-Neural-Brain-Backend": result["backend"], "X-Neural-Brain-Model": result["model"],
+        "Cache-Control": "no-store"})
+
+
 # ═══ WebSocket ═══
 
 @app.websocket("/ws")
@@ -907,11 +965,23 @@ async def websocket_chat(ws: WebSocket):
 
 # ═══ Serve Frontend ═══
 frontend_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "frontend")
+# The screen loads nothing from other sites and runs no inline script, so the
+# policy can be strict. Microphone only for this origin.
+FRONTEND_HEADERS = {
+    "Content-Security-Policy": ("default-src 'self'; script-src 'self'; style-src 'self'; "
+                                "img-src 'self' data:; media-src 'self' blob:; "
+                                "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'"),
+    "Permissions-Policy": "microphone=(self), camera=(), geolocation=()",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Cache-Control": "no-cache",
+}
+
 if os.path.exists(frontend_dir):
     app.mount("/static", StaticFiles(directory=frontend_dir), name="static")
     @app.get("/")
     async def serve_index():
-        return FileResponse(os.path.join(frontend_dir, "index.html"))
+        return FileResponse(os.path.join(frontend_dir, "index.html"), headers=FRONTEND_HEADERS)
 
 
 if __name__ == "__main__":
